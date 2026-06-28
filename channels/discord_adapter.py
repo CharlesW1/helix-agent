@@ -11,7 +11,7 @@ import logging
 from typing import Optional
 
 import discord
-from discord import Message, DMChannel
+from discord import Message, DMChannel, app_commands
 
 from channels.base import ChannelAdapter, MessageHandler
 from channels.slash_commands import handle_slash
@@ -35,6 +35,7 @@ class DiscordAdapter(ChannelAdapter):
         self.session_manager = session_manager
         self.audit_logger = audit_logger
         self._client: Optional[discord.Client] = None
+        self._tree: Optional[app_commands.CommandTree] = None
         self._debounce_tasks: dict[str, asyncio.Task] = {}
 
     async def start(self) -> None:
@@ -49,10 +50,17 @@ class DiscordAdapter(ChannelAdapter):
         intents.guild_messages = True
 
         self._client = discord.Client(intents=intents)
+        self._tree = app_commands.CommandTree(self._client)
+        self._register_commands()
 
         @self._client.event
         async def on_ready():
             logger.info(f"Discord connected as {self._client.user} ({self._client.user.id})")
+            try:
+                synced = await self._tree.sync()
+                logger.info(f"Synced {len(synced)} global application command(s)")
+            except Exception as e:
+                logger.error(f"Failed to sync application commands: {e}")
 
         @self._client.event
         async def on_message(message: Message):
@@ -338,6 +346,171 @@ class DiscordAdapter(ChannelAdapter):
                 except Exception:
                     pass
             cleanup_file(file_path)
+
+    # ── Native Discord slash commands (app_commands) ───────────────────────
+    # These are thin wrappers: each one builds the equivalent text command
+    # string and delegates to the *same* handle_slash() used by the text
+    # "/command" path, so there is exactly one implementation of each
+    # command's behavior. The text path keeps working unchanged as a fallback
+    # (e.g. for DMs/clients where slash command propagation hasn't landed
+    # yet, or for AGENT_COMMANDS which aren't registered natively).
+
+    async def _run_native_command(self, interaction: discord.Interaction, command_str: str) -> None:
+        cfg = get_config()
+        if not cfg.discord.enabled:
+            await interaction.response.send_message("Discord integration is disabled.", ephemeral=True)
+            return
+
+        sender_id = str(interaction.user.id)
+        sender_name = str(interaction.user.display_name)
+        is_dm = interaction.guild is None
+
+        if not is_dm:
+            channel_id = str(interaction.channel_id)
+            guild_channels = cfg.discord.guild_channels
+            if guild_channels and channel_id not in guild_channels:
+                await interaction.response.send_message(
+                    "This command isn't available in this channel.", ephemeral=True
+                )
+                return
+
+        deny_reason = self.auth.check_discord(sender_id)
+        if deny_reason:
+            logger.warning(f"Discord auth denied {sender_id} (slash command): {deny_reason}")
+            await interaction.response.send_message("You're not authorized to use this bot.", ephemeral=True)
+            return
+
+        channel = "discord_dm" if is_dm else "discord_guild"
+        peer = sender_id
+        allow_bash = is_owner_sender(channel, peer)
+
+        if self.audit_logger:
+            self.audit_logger.log(
+                "message_received", channel="discord", sender_id=sender_id,
+                sender_name=sender_name, content_preview=command_str[:200],
+            )
+
+        await interaction.response.defer(thinking=True)
+
+        async def send_fn(text: str) -> None:
+            for part in self._split_message(text):
+                await interaction.followup.send(part, suppress_embeds=True)
+            if self.audit_logger:
+                self.audit_logger.log(
+                    "message_sent", channel="discord", sender_id=sender_id, content_preview=text[:200]
+                )
+
+        try:
+            handled = await handle_slash(
+                command_str, channel, peer,
+                self.session_manager, self.agent_loop,
+                send_fn, allow_bash=allow_bash,
+            )
+            if not handled:
+                # Shouldn't happen for the harness-only commands registered
+                # natively, but fall back to the same agent-handled path the
+                # text interception uses, for safety.
+                wrapped = self._wrap_agent_slash(command_str)
+                response_parts = []
+                async for chunk in self.agent_loop.run(channel, peer, wrapped, allow_bash=allow_bash):
+                    response_parts.append(chunk)
+                full = "".join(response_parts)
+                if full.strip() and full.strip() != "NO_REPLY":
+                    await send_fn(full)
+        except Exception as e:
+            logger.error(f"Native slash command error ({command_str!r}): {e}", exc_info=True)
+            try:
+                await interaction.followup.send("Something went wrong running that command.")
+            except Exception:
+                pass
+
+    def _register_commands(self) -> None:
+        tree = self._tree
+
+        async def _simple(interaction: discord.Interaction, command: str) -> None:
+            await self._run_native_command(interaction, command)
+
+        @tree.command(name="new", description="Start a new session")
+        async def _cmd_new(interaction: discord.Interaction):
+            await _simple(interaction, "/new")
+
+        @tree.command(name="reset", description="Start a new session")
+        async def _cmd_reset(interaction: discord.Interaction):
+            await _simple(interaction, "/reset")
+
+        @tree.command(name="clear", description="Clear session history")
+        async def _cmd_clear(interaction: discord.Interaction):
+            await _simple(interaction, "/clear")
+
+        @tree.command(name="compact", description="Summarize and compress the current session history")
+        async def _cmd_compact(interaction: discord.Interaction):
+            await _simple(interaction, "/compact")
+
+        @tree.command(name="status", description="Show session + model info")
+        async def _cmd_status(interaction: discord.Interaction):
+            await _simple(interaction, "/status")
+
+        @tree.command(name="help", description="List available commands")
+        async def _cmd_help(interaction: discord.Interaction):
+            await _simple(interaction, "/help")
+
+        @tree.command(name="session", description="Show active session details")
+        async def _cmd_session(interaction: discord.Interaction):
+            await _simple(interaction, "/session")
+
+        @tree.command(name="memory", description="Show today's memory log")
+        async def _cmd_memory(interaction: discord.Interaction):
+            await _simple(interaction, "/memory")
+
+        @tree.command(name="heartbeat", description="Trigger a heartbeat check")
+        async def _cmd_heartbeat(interaction: discord.Interaction):
+            await _simple(interaction, "/heartbeat")
+
+        @tree.command(name="agent", description="Show this agent's identity")
+        async def _cmd_agent(interaction: discord.Interaction):
+            await _simple(interaction, "/agent")
+
+        @tree.command(name="stop", description="Cancel any in-flight request for this session")
+        async def _cmd_stop(interaction: discord.Interaction):
+            await _simple(interaction, "/stop")
+
+        async def _model_autocomplete(interaction: discord.Interaction, current: str):
+            cfg = get_config()
+            current = (current or "").lower()
+            choices = [
+                app_commands.Choice(name=f"{m.alias} ({m.tier}) — {m.description}"[:100], value=m.alias)
+                for m in cfg.models.roster
+                if current in m.alias.lower()
+            ]
+            return choices[:25]
+
+        @tree.command(name="model", description="Switch or show the active model")
+        @app_commands.describe(alias="Model alias (haiku/sonnet/opus) — leave empty to see current + options")
+        @app_commands.autocomplete(alias=_model_autocomplete)
+        async def _cmd_model(interaction: discord.Interaction, alias: Optional[str] = None):
+            await _simple(interaction, f"/model {alias}" if alias else "/model")
+
+        @tree.command(name="queue", description="Add a background task to the queue")
+        @app_commands.describe(prompt="What should the agent work on in the background?")
+        async def _cmd_queue(interaction: discord.Interaction, prompt: str):
+            await _simple(interaction, f"/queue {prompt}")
+
+        tasks_group = app_commands.Group(name="tasks", description="Manage the background task queue")
+
+        @tasks_group.command(name="status", description="Show task queue status")
+        async def _tasks_status(interaction: discord.Interaction):
+            await _simple(interaction, "/tasks")
+
+        @tasks_group.command(name="clear", description="Remove completed/errored tasks")
+        async def _tasks_clear(interaction: discord.Interaction):
+            await _simple(interaction, "/tasks clear")
+
+        @tasks_group.command(name="cancel", description="Cancel a pending task")
+        @app_commands.describe(task_id="The task ID shown in /tasks status")
+        async def _tasks_cancel(interaction: discord.Interaction, task_id: str):
+            await _simple(interaction, f"/tasks cancel {task_id}")
+
+        tree.add_command(tasks_group)
 
     def _wrap_agent_slash(self, command_str: str) -> str:
         parts = command_str.split(None, 1)

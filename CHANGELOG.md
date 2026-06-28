@@ -2,6 +2,17 @@
 
 All notable changes to Helix Agent will be documented here.
 
+## [Unreleased]
+
+### Added
+- Native Discord slash commands (`discord.app_commands`) for every harness command — `/new`, `/reset`, `/clear`, `/compact`, `/status`, `/help`, `/session`, `/memory`, `/heartbeat`, `/agent`, `/stop`, `/model` (with live autocomplete from the model roster), `/queue`, and `/tasks` (now a command group: `/tasks status`, `/tasks clear`, `/tasks cancel`). Synced globally on startup. Native commands delegate to the existing `handle_slash()` so there's one implementation per command; the original text-based `/command` interception still works unchanged as a fallback.
+- `/agent` command (text + native) — shows the agent's identity (name, full name, emoji, vibe) from `IDENTITY.md`. Previously listed in `HARNESS_COMMANDS` but never implemented.
+- `/stop` command (text + native) — acknowledges cancellation of any in-flight request for the session (the cancellation itself already happens via existing debounce-collision handling in the Discord adapter). Previously listed in `HARNESS_COMMANDS` but never implemented.
+
+### Notes
+- If the bot was originally invited with only the `bot` OAuth scope, it needs to be re-invited with the `applications.commands` scope for native slash commands to appear in Discord.
+- Global command sync can take up to ~1 hour to propagate to all guilds (Discord-side limitation, not Helix).
+
 ## [1.3.2] - 2026-04-18
 
 ### Fixed

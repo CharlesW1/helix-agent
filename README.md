@@ -30,7 +30,7 @@ Helix ships with four built-in themes — each available in dark and light mode.
 
 - **Persistent agent identity** — your agent has a name, personality, and memory that survives across sessions
 - **Web admin UI** — chat with your agent, manage sessions, view logs, configure settings from your browser
-- **Discord + Telegram Integration** — optional always-on messaging so you can talk to your agent from your phone
+- **Discord + Telegram Integration** — optional always-on messaging so you can talk to your agent from your phone (Discord supports both native `/slash` commands with autocomplete and plain-text `/command` messages)
 - **Memory system** — daily logs + long-term memory files your agent reads and writes automatically
 - **Custom slash commands** — drop a `.md` file in the commands folder, it becomes a `/command`
 - **Scheduled tasks** — cron jobs that run your agent on a schedule (heartbeat checks, automated workflows)

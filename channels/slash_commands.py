@@ -321,6 +321,43 @@ async def handle_slash(
         await send_fn("\n".join(lines))
         return True
 
+    # ── /agent ─────────────────────────────────────────────────────────────
+    if cmd == "/agent":
+        import re as _re
+        identity_file = Path(cfg.workspace_path) / "IDENTITY.md"
+        if not identity_file.exists():
+            await send_fn("No IDENTITY.md found in workspace.")
+            return True
+        content = identity_file.read_text()
+        fields = dict(_re.findall(r"\*\*([^*]+):\*\*\s*(.+)", content))
+
+        def _field(*names: str, default: str = "_(not set)_") -> str:
+            for n in names:
+                for k, v in fields.items():
+                    if k.strip().lower() == n.lower():
+                        v = v.strip()
+                        return v if v else default
+            return default
+
+        name = _field("Name")
+        full_name = _field("Full name", default="")
+        emoji = _field("Emoji", default="")
+        vibe = _field("Vibe")
+        lines = [f"**Agent Identity** {emoji}".strip()]
+        lines.append(f"Name: `{name}`" + (f" (full name: `{full_name}`)" if full_name else ""))
+        lines.append(f"Vibe: {vibe}")
+        await send_fn("\n".join(lines))
+        return True
+
+    # ── /stop ──────────────────────────────────────────────────────────────
+    if cmd == "/stop":
+        # Sending this command already cancels any in-flight request for this
+        # sender via the debounce-collision logic in the channel adapter
+        # (a new incoming message replaces/cancels the task tracked for that
+        # sender). This handler just confirms it for the user.
+        await send_fn("🛑 Stopped. Any in-flight request for this session has been cancelled.")
+        return True
+
     # ── Check custom commands ──────────────────────────────────────────────
     commands_dir = Path(cfg.workspace_path) / "commands"
     if commands_dir.exists():
