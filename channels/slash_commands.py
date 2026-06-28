@@ -41,6 +41,7 @@ async def handle_slash(
     session_manager,
     agent_loop,
     send_fn: Callable[[str], Awaitable[None]],
+    allow_bash: bool = True,
 ) -> bool:
     """
     Process a slash command. Returns True if handled (suppress normal processing).
@@ -346,7 +347,7 @@ async def handle_slash(
             injected = f"[Custom command /{cmd_name} triggered]\n\n{cmd_content}\n\nUser args: {args}"
             # Run through agent loop
             response_parts = []
-            async for chunk in agent_loop.run(channel, peer, injected):
+            async for chunk in agent_loop.run(channel, peer, injected, allow_bash=allow_bash):
                 response_parts.append(chunk)
             full = "".join(response_parts)
             if full.strip() and full.strip() != "NO_REPLY":

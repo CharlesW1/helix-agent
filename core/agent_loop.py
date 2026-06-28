@@ -40,10 +40,12 @@ class AgentLoop:
         peer: str,
         user_message: str,
         model_override: Optional[str] = None,
+        allow_bash: bool = True,
     ) -> AsyncGenerator[str, None]:
         """
         Main agent turn. Yields response text.
         Yields NO_REPLY sentinel if response should be suppressed.
+        allow_bash=False omits the Bash tool — used for non-owner senders.
         """
         get_config()
         session = await self.session_manager.get_or_create(channel, peer)
@@ -68,6 +70,7 @@ class AgentLoop:
                     user_message=user_message,
                     claude_session_id=claude_session_id,
                     is_new_session=is_new_session,
+                    allow_bash=allow_bash,
                 )
 
                 # Persist claude_session_id if new or changed (fresh start or resume fallback)
@@ -91,11 +94,11 @@ class AgentLoop:
                 logger.error(f"Full traceback: {traceback.format_exc()}")
                 yield "Something went wrong. Please try again."
 
-    async def _collect(self, channel: str, peer: str, message: str, model: str = None) -> Optional[str]:
+    async def _collect(self, channel: str, peer: str, message: str, model: str = None, allow_bash: bool = True) -> Optional[str]:
         """Run agent and collect full response. Returns None for NO_REPLY/errors."""
         try:
             parts = []
-            async for chunk in self.run(channel, peer, message, model_override=model):
+            async for chunk in self.run(channel, peer, message, model_override=model, allow_bash=allow_bash):
                 parts.append(chunk)
             full = "".join(parts)
             if not full.strip() or full.strip().startswith(NO_REPLY) or "Something went wrong" in full:

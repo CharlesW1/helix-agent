@@ -58,11 +58,13 @@ class DiscordConfig(BaseModel):
     allowed_users: list[str] = Field(default_factory=list)   # Discord snowflake IDs
     guild_channels: list[str] = Field(default_factory=list)  # Channel IDs to listen in
     mention_only: bool = False  # Only respond when mentioned in guild channels
+    owner_id: str = ""  # Snowflake ID granted Bash tool access; "" = nobody gets it
 
 
 class TelegramConfig(BaseModel):
     enabled: bool = False
     allowed_users: list[int] = Field(default_factory=list)   # Telegram user IDs
+    owner_id: int = 0  # User ID granted Bash tool access; 0 = nobody gets it
 
 
 class RateLimitConfig(BaseModel):

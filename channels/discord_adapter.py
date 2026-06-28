@@ -15,7 +15,7 @@ from discord import Message, DMChannel
 
 from channels.base import ChannelAdapter, MessageHandler
 from channels.slash_commands import handle_slash
-from security.auth import AuthManager
+from security.auth import AuthManager, is_owner_sender
 from security.input_validator import sanitize_for_context
 from security.secrets import get_secret
 from core.config import get_config
@@ -165,6 +165,7 @@ class DiscordAdapter(ChannelAdapter):
 
         channel = "discord_dm" if is_dm else "discord_guild"
         peer = sender_id
+        allow_bash = is_owner_sender(channel, peer)
 
         # ── Harness slash commands: instant response, no status indicators ──
         async def send_slash_reply(text: str) -> None:
@@ -188,6 +189,7 @@ class DiscordAdapter(ChannelAdapter):
                 content, channel, peer,
                 self.session_manager, self.agent_loop,
                 send_slash_reply,
+                allow_bash=allow_bash,
             )
             if handled:
                 return
@@ -296,7 +298,7 @@ class DiscordAdapter(ChannelAdapter):
 
         try:
             response_parts = []
-            async for chunk in self.agent_loop.run(channel, peer, clean_content):
+            async for chunk in self.agent_loop.run(channel, peer, clean_content, allow_bash=allow_bash):
                 response_parts.append(chunk)
             full_response = "".join(response_parts)
             if full_response.strip() and full_response.strip() != "NO_REPLY":

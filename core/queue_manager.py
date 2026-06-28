@@ -26,6 +26,7 @@ from typing import Optional
 import aiosqlite
 
 from core.config import get_config
+from security.auth import is_owner_sender
 
 logger = logging.getLogger("helix.queue")
 
@@ -278,8 +279,9 @@ class QueueManager:
         wrapped_prompt = _wrap_prompt(task["prompt"])
 
         try:
+            allow_bash = is_owner_sender(task["channel"], task["peer"])
             result = await self._agent_loop._collect(
-                "queue", task["id"], wrapped_prompt, model
+                "queue", task["id"], wrapped_prompt, model, allow_bash=allow_bash
             )
             if result is None:
                 result = "(no response)"

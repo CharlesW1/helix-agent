@@ -16,7 +16,7 @@ from telegram.constants import ChatAction
 from channels.base import ChannelAdapter
 from channels.base import MessageHandler as HelixMessageHandler
 from channels.slash_commands import handle_slash
-from security.auth import AuthManager
+from security.auth import AuthManager, is_owner_sender
 from security.input_validator import sanitize_for_context
 from security.secrets import get_secret
 from core.config import get_config
@@ -175,6 +175,7 @@ class TelegramAdapter(ChannelAdapter):
     ) -> None:
         channel = "telegram"
         peer = str(user_id)
+        allow_bash = is_owner_sender(channel, peer)
 
         async def send_reply(text: str) -> None:
             try:
@@ -191,6 +192,7 @@ class TelegramAdapter(ChannelAdapter):
                 content, channel, peer,
                 self.session_manager, self.agent_loop,
                 send_reply,
+                allow_bash=allow_bash,
             )
             if handled:
                 return
@@ -240,7 +242,7 @@ class TelegramAdapter(ChannelAdapter):
         typing_task = asyncio.create_task(_keep_typing())
         try:
             response_parts = []
-            async for chunk in self.agent_loop.run(channel, peer, clean_content):
+            async for chunk in self.agent_loop.run(channel, peer, clean_content, allow_bash=allow_bash):
                 response_parts.append(chunk)
             full_response = "".join(response_parts)
             if full_response.strip() and full_response.strip() != "NO_REPLY":

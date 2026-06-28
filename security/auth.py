@@ -78,3 +78,17 @@ class AuthManager:
     def _log_rejection(self, channel: str, sender_id: str, reason: str) -> None:
         if self.audit_logger:
             self.audit_logger.log("auth_rejection", channel=channel, sender_id=sender_id, reason=reason)
+
+
+def is_owner_sender(channel: str, peer: str) -> bool:
+    """
+    True if (channel, peer) is the configured owner, or an internal/system
+    channel (heartbeat, cron, web admin, etc). Gates Bash tool access — only
+    the owner (or trusted internal triggers) get it.
+    """
+    cfg = get_config()
+    if channel in ("discord_dm", "discord_guild"):
+        return bool(cfg.discord.owner_id) and str(peer) == str(cfg.discord.owner_id)
+    if channel == "telegram":
+        return bool(cfg.telegram.owner_id) and str(peer) == str(cfg.telegram.owner_id)
+    return True

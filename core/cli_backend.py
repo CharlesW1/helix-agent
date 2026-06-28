@@ -57,18 +57,31 @@ async def _invoke(
     user_message: str,
     session_args: list[str],
     timeout: int,
+    allow_bash: bool = True,
 ) -> Tuple[str, str]:
     """
     Run claude -p with the given session flags.
     Returns (response_text, session_id_used).
     """
+    # Scope file tools to the project directory only — Glob does not honor
+    # path specifiers (it falls back to a blanket allow), so it's omitted
+    # rather than scoped. --setting-sources excludes the user's global
+    # ~/.claude/settings.json, which otherwise grants broad home-directory access.
+    project_glob = f"{HELIX_DIR}/**"
     cmd = [
         CLAUDE_BIN, "-p",
         "--output-format", "json",
         "--model", model,
         "--system-prompt", system,
-        "--allowedTools", "Bash Edit Read Write Glob Grep WebFetch WebSearch",
-    ] + session_args
+        "--setting-sources", "project,local",
+        "--allowedTools",
+        f"Bash Edit({project_glob}) Read({project_glob}) Write({project_glob}) Grep({project_glob}) WebFetch WebSearch",
+    ]
+    if not allow_bash:
+        # Omitting Bash from --allowedTools does NOT block it — Bash defaults
+        # to allowed unless explicitly denied. Must use --disallowedTools.
+        cmd += ["--disallowedTools", "Bash"]
+    cmd += session_args
 
     logger.debug(f"CLI call: model={model}, session_args={session_args}, msg_len={len(user_message)}")
 
@@ -121,6 +134,7 @@ async def call_claude(
     claude_session_id: Optional[str] = None,
     is_new_session: bool = False,
     timeout: int = DEFAULT_TIMEOUT,
+    allow_bash: bool = True,
 ) -> Tuple[str, str, dict]:
     """
     Call claude CLI. Returns (response_text, claude_session_id_used, usage_dict).
@@ -131,17 +145,18 @@ async def call_claude(
     - New session (is_new_session=True or no claude_session_id): --session-id <new_uuid>
     - Resume: --resume <claude_session_id>
     - If resume fails for any reason, falls back to a fresh --session-id
+    - allow_bash=False omits the Bash tool entirely (used for non-owner senders)
     """
     if is_new_session or not claude_session_id:
         new_id = str(uuid.uuid4())
         logger.info(f"Starting new Claude session: {new_id}")
-        return await _invoke(model, system, user_message, ["--session-id", new_id], timeout)
+        return await _invoke(model, system, user_message, ["--session-id", new_id], timeout, allow_bash)
 
     # Try resume
     try:
         logger.debug(f"Resuming Claude session: {claude_session_id}")
-        return await _invoke(model, system, user_message, ["--resume", claude_session_id], timeout)
+        return await _invoke(model, system, user_message, ["--resume", claude_session_id], timeout, allow_bash)
     except Exception as e:
         logger.warning(f"Resume failed for session {claude_session_id}, falling back to new session: {e}")
         new_id = str(uuid.uuid4())
-        return await _invoke(model, system, user_message, ["--session-id", new_id], timeout)
+        return await _invoke(model, system, user_message, ["--session-id", new_id], timeout, allow_bash)
