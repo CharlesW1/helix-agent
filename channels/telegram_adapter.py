@@ -177,6 +177,10 @@ class TelegramAdapter(ChannelAdapter):
         peer = str(user_id)
         allow_bash = is_owner_sender(channel, peer)
 
+        # /ask gets its own session, separate from the main conversation
+        if content and content.split(None, 1)[0].lower() == "/ask":
+            channel = f"{channel}:ask"
+
         async def send_reply(text: str) -> None:
             try:
                 for part in self._split_message(text):
@@ -273,4 +277,6 @@ class TelegramAdapter(ChannelAdapter):
             return f"[Memory request] Please save the following to your memory:\n\n{args}"
         elif cmd == "/forget":
             return f"[Memory request] Please remove the following from your memory if you have it:\n\n{args}"
+        elif cmd == "/ask":
+            return args
         return command_str

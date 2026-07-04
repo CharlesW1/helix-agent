@@ -30,7 +30,7 @@ def set_queue_manager(qm) -> None:
 
 # Agent-handled: injected with special framing
 AGENT_COMMANDS = {
-    "/think", "/do", "/remember", "/forget",
+    "/think", "/do", "/remember", "/forget", "/ask",
 }
 
 
@@ -64,6 +64,8 @@ async def handle_slash(
             "`/memory` — Open today's memory log\n"
             "`/clear` — Clear session history\n"
             "`/think [deep]` — Deep reasoning mode\n"
+            "`/ask <question>` — Ask a question, get an immediate reply (own session)\n"
+            "`/ask reset` — Reset the /ask session (separate from main session)\n"
             "`/do <task>` — Execute a task\n"
             "`/remember <text>` — Save to memory\n"
             "`/forget <text>` — Remove from memory\n"
@@ -80,6 +82,13 @@ async def handle_slash(
     if cmd in ("/new", "/reset", "/clear"):
         await session_manager.reset_session(channel, peer)
         await send_fn("Session reset. Fresh start.")
+        return True
+
+    # ── /ask reset|new|clear — resets the dedicated /ask session ───────────
+    # (channel is already namespaced to "...:ask" by the caller for /ask)
+    if cmd == "/ask" and args.strip().lower() in ("reset", "new", "clear"):
+        await session_manager.reset_session(channel, peer)
+        await send_fn("Ask session reset. Fresh start.")
         return True
 
     # ── /model ─────────────────────────────────────────────────────────────
@@ -415,4 +424,6 @@ def wrap_agent_slash(command_str: str) -> str:
         return f"[Memory request] Please save the following to your memory:\n\n{args}"
     elif cmd == "/forget":
         return f"[Memory request] Please remove the following from your memory if you have it:\n\n{args}"
+    elif cmd == "/ask":
+        return args
     return command_str

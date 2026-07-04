@@ -175,6 +175,10 @@ class DiscordAdapter(ChannelAdapter):
         peer = sender_id
         allow_bash = is_owner_sender(channel, peer)
 
+        # /ask gets its own session, separate from the main conversation
+        if content and content.split(None, 1)[0].lower() == "/ask":
+            channel = f"{channel}:ask"
+
         # ── Harness slash commands: instant response, no status indicators ──
         async def send_slash_reply(text: str) -> None:
             try:
@@ -384,6 +388,10 @@ class DiscordAdapter(ChannelAdapter):
         peer = sender_id
         allow_bash = is_owner_sender(channel, peer)
 
+        # /ask gets its own session, separate from the main conversation
+        if command_str and command_str.split(None, 1)[0].lower() == "/ask":
+            channel = f"{channel}:ask"
+
         if self.audit_logger:
             self.audit_logger.log(
                 "message_received", channel="discord", sender_id=sender_id,
@@ -427,50 +435,72 @@ class DiscordAdapter(ChannelAdapter):
     def _register_commands(self) -> None:
         tree = self._tree
 
+        # Every command must explicitly opt in to being usable when the app is
+        # installed to a user's profile (rather than added as a guild member),
+        # and to being invoked outside a guild context (DMs, group DMs, or a
+        # guild the bot itself isn't a member of). Without these decorators,
+        # Discord defaults a command to guild-install-only — it silently won't
+        # appear for a user-installed app anywhere the bot isn't already a member.
+        def _everywhere(f):
+            f = app_commands.allowed_installs(guilds=True, users=True)(f)
+            f = app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)(f)
+            return f
+
         async def _simple(interaction: discord.Interaction, command: str) -> None:
             await self._run_native_command(interaction, command)
 
         @tree.command(name="new", description="Start a new session")
+        @_everywhere
         async def _cmd_new(interaction: discord.Interaction):
             await _simple(interaction, "/new")
 
         @tree.command(name="reset", description="Start a new session")
+        @_everywhere
         async def _cmd_reset(interaction: discord.Interaction):
             await _simple(interaction, "/reset")
 
         @tree.command(name="clear", description="Clear session history")
+        @_everywhere
         async def _cmd_clear(interaction: discord.Interaction):
             await _simple(interaction, "/clear")
 
         @tree.command(name="compact", description="Summarize and compress the current session history")
+        @_everywhere
         async def _cmd_compact(interaction: discord.Interaction):
             await _simple(interaction, "/compact")
 
         @tree.command(name="status", description="Show session + model info")
+        @_everywhere
         async def _cmd_status(interaction: discord.Interaction):
             await _simple(interaction, "/status")
 
         @tree.command(name="help", description="List available commands")
+        @_everywhere
         async def _cmd_help(interaction: discord.Interaction):
             await _simple(interaction, "/help")
 
         @tree.command(name="session", description="Show active session details")
+        @_everywhere
         async def _cmd_session(interaction: discord.Interaction):
             await _simple(interaction, "/session")
 
         @tree.command(name="memory", description="Show today's memory log")
+        @_everywhere
         async def _cmd_memory(interaction: discord.Interaction):
             await _simple(interaction, "/memory")
 
         @tree.command(name="heartbeat", description="Trigger a heartbeat check")
+        @_everywhere
         async def _cmd_heartbeat(interaction: discord.Interaction):
             await _simple(interaction, "/heartbeat")
 
         @tree.command(name="agent", description="Show this agent's identity")
+        @_everywhere
         async def _cmd_agent(interaction: discord.Interaction):
             await _simple(interaction, "/agent")
 
         @tree.command(name="stop", description="Cancel any in-flight request for this session")
+        @_everywhere
         async def _cmd_stop(interaction: discord.Interaction):
             await _simple(interaction, "/stop")
 
@@ -485,17 +515,32 @@ class DiscordAdapter(ChannelAdapter):
             return choices[:25]
 
         @tree.command(name="model", description="Switch or show the active model")
+        @_everywhere
         @app_commands.describe(alias="Model alias (haiku/sonnet/opus) — leave empty to see current + options")
         @app_commands.autocomplete(alias=_model_autocomplete)
         async def _cmd_model(interaction: discord.Interaction, alias: Optional[str] = None):
             await _simple(interaction, f"/model {alias}" if alias else "/model")
 
         @tree.command(name="queue", description="Add a background task to the queue")
+        @_everywhere
         @app_commands.describe(prompt="What should the agent work on in the background?")
         async def _cmd_queue(interaction: discord.Interaction, prompt: str):
             await _simple(interaction, f"/queue {prompt}")
 
-        tasks_group = app_commands.Group(name="tasks", description="Manage the background task queue")
+        @tree.command(name="ask", description="Ask the agent a question and get an immediate reply")
+        @_everywhere
+        @app_commands.describe(question="What do you want to ask?")
+        async def _cmd_ask(interaction: discord.Interaction, question: str):
+            await _simple(interaction, f"/ask {question}")
+
+        # allowed_installs/allowed_contexts decorators don't work on subcommands
+        # (a Discord API limitation) — must be set on the Group itself instead.
+        tasks_group = app_commands.Group(
+            name="tasks",
+            description="Manage the background task queue",
+            allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+            allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+        )
 
         @tasks_group.command(name="status", description="Show task queue status")
         async def _tasks_status(interaction: discord.Interaction):
@@ -526,4 +571,6 @@ class DiscordAdapter(ChannelAdapter):
             return f"[Memory request] Please save the following to your memory:\n\n{args}"
         elif cmd == "/forget":
             return f"[Memory request] Please remove the following from your memory if you have it:\n\n{args}"
+        elif cmd == "/ask":
+            return args
         return command_str
