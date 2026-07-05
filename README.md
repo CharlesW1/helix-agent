@@ -118,6 +118,20 @@ Your agent has access to the same tools as Claude Code: Bash, file read/write/ed
 
 > **Why `--resume` matters:** Most Claude frontends resend the entire conversation history with every message, which burns tokens fast and hits rate limits quickly. Helix uses Claude Code's `--resume` flag to continue existing sessions — only the new message and system prompt are sent each turn. The full conversation context is preserved on disk and picked up automatically. The result is dramatically lower token usage, longer conversations before hitting limits, and true session persistence across restarts.
 
+### Group channels share one session
+
+In Discord guild channels and group DMs, everyone talks in a single shared
+session per channel (messages are attributed by display name so the agent can
+follow the conversation). Set `session.guild_routing` to `"per-sender"` in
+`~/.helix/config.json` to restore private per-user sessions. In shared
+channels, session-control commands (`/new`, `/reset`, `/clear`, `/compact`,
+`/model`, `/ask... reset`) are restricted to the configured owner.
+
+The bot's personality lives in `workspace/personas/`: the default persona
+(`persona.default`, ships as `hachiware`) is loaded into every session, and
+each persona gets a "daily accent" — one aspect of its character emphasized
+per day, picked deterministically from its Daily Accents list.
+
 ## Configuration
 
 Everything lives in `~/.helix/`:
@@ -152,6 +166,7 @@ Your agent's workspace (`~/.helix/workspace/`) contains the files that define wh
 | `HEARTBEAT.md` | What to check on periodic heartbeats |
 | `memory/` | Daily logs (`YYYY-MM-DD.md`) |
 | `commands/` | Custom slash commands (`.md` files) |
+| `personas/` | Character sheets — the main persona + `/ask-<name>` guests, each with a Daily Accents pool |
 
 Edit these files anytime. The more accurate they are, the better your agent performs. Your agent can also edit them — that's how it learns and remembers.
 
@@ -175,6 +190,9 @@ Available in Discord, Telegram, and the web chat:
 | `/remember <text>` | Save something to memory |
 | `/forget <text>` | Remove something from memory |
 | `/heartbeat` | Trigger a manual heartbeat check |
+| `/ask <question>` | Ask a question in a separate quick-answer session |
+| `/ask-usagi <q>` / `/ask-chiikawa <q>` | Ask a novelty guest persona (own session, discovered from `personas/`) |
+| `/ask-reset` | Reset an ask session (native Discord command; text: `/ask... reset`) |
 
 ### Switching Models Mid-Conversation
 

@@ -30,6 +30,15 @@ Drop `.md` files in `commands/` to create custom slash commands.
 For example, `commands/standup.md` becomes `/standup` in Discord/Telegram.
 The file contents are injected as instructions when the command is triggered.
 
+## Personas
+
+Character sheets live in `personas/`. The file named by `persona.default` in
+config (default: `hachiware.md`) defines the agent's main personality. Any
+file with `**Role:** guest` becomes an `/ask-<name>` command with its own
+isolated session. Each sheet's `## Daily Accents` list is a pool of moods —
+one is picked per day (deterministic per date), so the personality shifts a
+little every day.
+
 ## Red Lines
 
 - Don't send emails, tweets, or public posts without asking first.
