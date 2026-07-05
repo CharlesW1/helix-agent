@@ -6,7 +6,7 @@ Loads from ~/.helix/config.json. All sensitive values come from secrets.py, not 
 import json
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -81,11 +81,17 @@ class SecurityConfig(BaseModel):
 
 
 class SessionConfig(BaseModel):
-    routing: str = "per-channel-peer"
+    # "shared-channel": guild channels & group DMs share one session per channel
+    # "per-sender": legacy behavior — every sender gets a private session
+    guild_routing: Literal["shared-channel", "per-sender"] = "shared-channel"
     daily_reset_hour: int = 4   # Hour in configured timezone
     idle_reset_minutes: int = 0    # 0 = no idle reset
     compaction_token_budget: int = 20000
     compaction_keep_pct: float = 0.6
+
+
+class PersonaConfig(BaseModel):
+    default: str = "hachiware"  # persona sheet loaded for all main sessions
 
 
 class WebConfig(BaseModel):
@@ -120,6 +126,7 @@ class HelixConfig(BaseModel):
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
+    persona: PersonaConfig = Field(default_factory=PersonaConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     crons: list[CronJob] = Field(default_factory=list)

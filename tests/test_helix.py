@@ -1047,3 +1047,31 @@ class TestPersonaLoader:
         (d / "momonga.md").write_text("# P\n\nNo accents here.\n", encoding="utf-8")
         p = load_persona(d, "momonga")
         assert pick_accent(p, "2026-07-04", "helix") is None
+
+
+class TestPersonaAndRoutingConfig:
+    def test_persona_default(self):
+        from core.config import HelixConfig
+        cfg = HelixConfig()
+        assert cfg.persona.default == "hachiware"
+
+    def test_guild_routing_default_shared(self):
+        from core.config import HelixConfig
+        cfg = HelixConfig()
+        assert cfg.session.guild_routing == "shared-channel"
+
+    def test_old_routing_key_ignored(self):
+        from core.config import HelixConfig
+        cfg = HelixConfig.model_validate(
+            {"session": {"routing": "per-channel-peer", "daily_reset_hour": 5}}
+        )
+        assert cfg.session.daily_reset_hour == 5
+        assert cfg.session.guild_routing == "shared-channel"
+        assert not hasattr(cfg.session, "routing")
+
+    def test_guild_routing_rejects_unknown(self):
+        import pydantic
+        import pytest as _pytest
+        from core.config import SessionConfig
+        with _pytest.raises(pydantic.ValidationError):
+            SessionConfig(guild_routing="free-for-all")
