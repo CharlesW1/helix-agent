@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Awaitable
 
 from core.config import get_config
+from core.persona import guest_personas
 
 
 # ─── Harness-handled commands ─────────────────────────────────────────────────
@@ -33,6 +34,29 @@ AGENT_COMMANDS = {
     "/think", "/do", "/remember", "/forget", "/ask",
 }
 
+# Session-control commands gated to owners in shared (multi-user) sessions
+MANAGE_COMMANDS = {"/new", "/reset", "/clear", "/compact", "/model"}
+
+
+def _personas_dir() -> Path:
+    return Path(get_config().workspace_path) / "personas"
+
+
+def parse_ask_command(cmd: str):
+    """
+    Ask-family commands → (session_suffix, persona_name).
+    "/ask" → ("ask", None); "/ask-usagi" → ("ask-usagi", "usagi") when usagi
+    is a discovered guest persona. Non-ask or unknown guest → None.
+    """
+    cmd = cmd.lower()
+    if cmd == "/ask":
+        return ("ask", None)
+    if cmd.startswith("/ask-"):
+        name = cmd[len("/ask-"):]
+        if name in guest_personas(_personas_dir()):
+            return (f"ask-{name}", name)
+    return None
+
 
 async def handle_slash(
     command_str: str,
@@ -42,6 +66,7 @@ async def handle_slash(
     agent_loop,
     send_fn: Callable[[str], Awaitable[None]],
     allow_bash: bool = True,
+    can_manage_session: bool = True,
 ) -> bool:
     """
     Process a slash command. Returns True if handled (suppress normal processing).
@@ -53,8 +78,28 @@ async def handle_slash(
 
     cfg = get_config()
 
+    ask_parsed = parse_ask_command(cmd)
+    is_ask_reset = ask_parsed is not None and args.strip().lower() in ("reset", "new", "clear")
+
+    # ── Owner gating for shared (multi-user) sessions ──────────────────────
+    if (cmd in MANAGE_COMMANDS or is_ask_reset) and not can_manage_session:
+        await send_fn("⛔ Only the owner can manage the shared session in this channel.")
+        return True
+
+    # ── /ask[-persona] reset|new|clear — resets that dedicated session ─────
+    # (channel is already namespaced by the caller for ask-family commands)
+    if is_ask_reset:
+        await session_manager.reset_session(channel, peer)
+        await send_fn(f"{cmd.lstrip('/').capitalize()} session reset. Fresh start.")
+        return True
+
     # ── /help ──────────────────────────────────────────────────────────────
     if cmd == "/help":
+        guests = guest_personas(_personas_dir())
+        guest_lines = "".join(
+            f"`/ask-{p.name} <question>` — Ask {p.display_name} {p.emoji} (novelty persona, own session)\n"
+            for p in guests.values()
+        )
         await send_fn(
             "**Helix Commands**\n"
             "`/new` or `/reset` — Start a new session\n"
@@ -65,7 +110,8 @@ async def handle_slash(
             "`/clear` — Clear session history\n"
             "`/think [deep]` — Deep reasoning mode\n"
             "`/ask <question>` — Ask a question, get an immediate reply (own session)\n"
-            "`/ask reset` — Reset the /ask session (separate from main session)\n"
+            + guest_lines +
+            "`/ask... reset` — Reset that ask session (separate from main session)\n"
             "`/do <task>` — Execute a task\n"
             "`/remember <text>` — Save to memory\n"
             "`/forget <text>` — Remove from memory\n"
@@ -82,13 +128,6 @@ async def handle_slash(
     if cmd in ("/new", "/reset", "/clear"):
         await session_manager.reset_session(channel, peer)
         await send_fn("Session reset. Fresh start.")
-        return True
-
-    # ── /ask reset|new|clear — resets the dedicated /ask session ───────────
-    # (channel is already namespaced to "...:ask" by the caller for /ask)
-    if cmd == "/ask" and args.strip().lower() in ("reset", "new", "clear"):
-        await session_manager.reset_session(channel, peer)
-        await send_fn("Ask session reset. Fresh start.")
         return True
 
     # ── /model ─────────────────────────────────────────────────────────────
@@ -401,7 +440,7 @@ async def handle_slash(
             return True
 
     # ── Agent-handled commands: wrap and pass through ──────────────────────
-    if cmd in AGENT_COMMANDS:
+    if cmd in AGENT_COMMANDS or ask_parsed is not None:
         return False  # Let caller route with modified message
 
     # Unknown slash command
@@ -424,6 +463,6 @@ def wrap_agent_slash(command_str: str) -> str:
         return f"[Memory request] Please save the following to your memory:\n\n{args}"
     elif cmd == "/forget":
         return f"[Memory request] Please remove the following from your memory if you have it:\n\n{args}"
-    elif cmd == "/ask":
+    elif cmd == "/ask" or cmd.startswith("/ask-"):
         return args
     return command_str

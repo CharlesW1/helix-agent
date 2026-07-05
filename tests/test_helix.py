@@ -1203,3 +1203,141 @@ class TestAgentLoopPersona:
         assert captured["persona"] == "usagi"
         assert captured["is_new"] is True
         assert out == ["hi there"]
+
+
+class TestAskCommandParsing:
+    def _cfg_with_usagi(self, tmp_path):
+        d = tmp_path / "personas"
+        d.mkdir()
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        return _make_temp_config(tmp_path)
+
+    def test_plain_ask(self, tmp_path):
+        from channels.slash_commands import parse_ask_command
+        cfg = self._cfg_with_usagi(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            assert parse_ask_command("/ask") == ("ask", None)
+
+    def test_known_guest(self, tmp_path):
+        from channels.slash_commands import parse_ask_command
+        cfg = self._cfg_with_usagi(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            assert parse_ask_command("/ask-usagi") == ("ask-usagi", "usagi")
+            assert parse_ask_command("/ASK-USAGI") == ("ask-usagi", "usagi")
+
+    def test_unknown_guest_and_non_ask(self, tmp_path):
+        from channels.slash_commands import parse_ask_command
+        cfg = self._cfg_with_usagi(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            assert parse_ask_command("/ask-momonga") is None
+            assert parse_ask_command("/status") is None
+
+    def test_wrap_strips_ask_variants(self):
+        from channels.slash_commands import wrap_agent_slash
+        assert wrap_agent_slash("/ask what is up") == "what is up"
+        assert wrap_agent_slash("/ask-usagi where are my keys") == "where are my keys"
+
+
+class TestSharedSessionGating:
+    @pytest.mark.anyio
+    async def test_reset_blocked_for_non_owner(self, tmp_path):
+        from channels.slash_commands import handle_slash
+        sm = MagicMock()
+        sm.reset_session = AsyncMock()
+        sent = []
+
+        async def send(t):
+            sent.append(t)
+
+        cfg = _make_temp_config(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            handled = await handle_slash(
+                "/reset", "discord_guild", "chan:1", sm, MagicMock(), send,
+                can_manage_session=False,
+            )
+        assert handled is True
+        sm.reset_session.assert_not_awaited()
+        assert sent and "owner" in sent[0].lower()
+
+    @pytest.mark.anyio
+    async def test_ask_reset_blocked_for_non_owner(self, tmp_path):
+        from channels.slash_commands import handle_slash
+        sm = MagicMock()
+        sm.reset_session = AsyncMock()
+        sent = []
+
+        async def send(t):
+            sent.append(t)
+
+        d = tmp_path / "personas"
+        d.mkdir()
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        cfg = _make_temp_config(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            handled = await handle_slash(
+                "/ask-usagi reset", "discord_guild:ask-usagi", "chan:1",
+                sm, MagicMock(), send, can_manage_session=False,
+            )
+        assert handled is True
+        sm.reset_session.assert_not_awaited()
+
+    @pytest.mark.anyio
+    async def test_reset_allowed_when_can_manage(self, tmp_path):
+        from channels.slash_commands import handle_slash
+        sm = MagicMock()
+        sm.reset_session = AsyncMock()
+        sent = []
+
+        async def send(t):
+            sent.append(t)
+
+        cfg = _make_temp_config(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            handled = await handle_slash(
+                "/reset", "discord_dm", "42", sm, MagicMock(), send,
+                can_manage_session=True,
+            )
+        assert handled is True
+        sm.reset_session.assert_awaited_once()
+
+    @pytest.mark.anyio
+    async def test_ask_guest_reset_resets_namespaced_session(self, tmp_path):
+        from channels.slash_commands import handle_slash
+        sm = MagicMock()
+        sm.reset_session = AsyncMock()
+        sent = []
+
+        async def send(t):
+            sent.append(t)
+
+        d = tmp_path / "personas"
+        d.mkdir()
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        cfg = _make_temp_config(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            handled = await handle_slash(
+                "/ask-usagi reset", "discord_dm:ask-usagi", "42",
+                sm, MagicMock(), send, can_manage_session=True,
+            )
+        assert handled is True
+        sm.reset_session.assert_awaited_once_with("discord_dm:ask-usagi", "42")
+
+    @pytest.mark.anyio
+    async def test_ask_guest_question_returns_false_for_agent_routing(self, tmp_path):
+        from channels.slash_commands import handle_slash
+        sm = MagicMock()
+        sent = []
+
+        async def send(t):
+            sent.append(t)
+
+        d = tmp_path / "personas"
+        d.mkdir()
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        cfg = _make_temp_config(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            handled = await handle_slash(
+                "/ask-usagi where are my keys", "discord_dm:ask-usagi", "42",
+                sm, MagicMock(), send,
+            )
+        assert handled is False  # agent-handled: caller wraps and routes
