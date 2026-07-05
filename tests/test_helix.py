@@ -1075,3 +1075,92 @@ class TestPersonaAndRoutingConfig:
         from core.config import SessionConfig
         with _pytest.raises(pydantic.ValidationError):
             SessionConfig(guild_routing="free-for-all")
+
+
+# ---------------------------------------------------------------------------
+# Context engine — persona sheet + daily accent injection
+# ---------------------------------------------------------------------------
+
+HACHIWARE_FIXTURE = """# Persona: Hachiware (ハチワレ)
+
+- **Display name:** Hachi
+- **Emoji:** 🐱
+- **Role:** main
+
+## Character
+
+Cheerful blue-and-white cat. なんとかなれーッ！ (nantoka nare—!)
+
+## Daily Accents
+
+- Camera day
+- Extra-brave day
+"""
+
+
+class TestPersonaContextEngine:
+    def _workspace(self, tmp_path):
+        (tmp_path / "AGENTS.md").write_text("Agent instructions.", encoding="utf-8")
+        (tmp_path / "SOUL.md").write_text("Soul principles.", encoding="utf-8")
+        (tmp_path / "IDENTITY.md").write_text("- **Name:** Hachi", encoding="utf-8")
+        (tmp_path / "USER.md").write_text("About the user.", encoding="utf-8")
+        (tmp_path / "MEMORY.md").write_text("Long-term memory.", encoding="utf-8")
+        (tmp_path / "HEARTBEAT.md").write_text("Heartbeat duties.", encoding="utf-8")
+        d = tmp_path / "personas"
+        d.mkdir()
+        (d / "hachiware.md").write_text(HACHIWARE_FIXTURE, encoding="utf-8")
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        return _make_temp_config(tmp_path)
+
+    def test_main_session_includes_persona_and_accent(self, tmp_path):
+        cfg = self._workspace(tmp_path)
+        with patch("core.context_engine.get_config", return_value=cfg):
+            from core.context_engine import build_system_prompt
+            prompt = build_system_prompt(is_new_session=True)
+        assert "Cheerful blue-and-white cat" in prompt      # persona sheet body
+        assert "## Persona: Hachi" in prompt
+        assert "Soul principles." in prompt                  # full bootstrap kept
+        assert "Heartbeat duties." in prompt
+        assert "## Today's Mood" in prompt
+        assert ("Camera day" in prompt) or ("Extra-brave day" in prompt)
+        assert "## Daily Accents" not in prompt              # pool not leaked
+
+    def test_accent_stable_within_day(self, tmp_path):
+        cfg = self._workspace(tmp_path)
+        with patch("core.context_engine.get_config", return_value=cfg):
+            from core.context_engine import build_system_prompt
+            p1 = build_system_prompt(is_new_session=True)
+            p2 = build_system_prompt(is_new_session=True)
+        assert p1 == p2
+
+    def test_guest_session_trims_identity(self, tmp_path):
+        cfg = self._workspace(tmp_path)
+        with patch("core.context_engine.get_config", return_value=cfg):
+            from core.context_engine import build_system_prompt
+            prompt = build_system_prompt(is_new_session=True, persona="usagi")
+        assert "Chaos rabbit" in prompt                      # guest sheet present
+        assert "You are Usagi" in prompt                     # guest header
+        assert "guest character" in prompt
+        assert "/ask-usagi" in prompt
+        assert "Soul principles." not in prompt              # SOUL excluded
+        assert "- **Name:** Hachi" not in prompt             # IDENTITY excluded
+        assert "Heartbeat duties." not in prompt             # HEARTBEAT excluded
+        assert "About the user." in prompt                   # USER kept
+        assert "Long-term memory." in prompt                 # MEMORY kept
+
+    def test_missing_persona_degrades_gracefully(self, tmp_path):
+        cfg = _make_temp_config(tmp_path)
+        (tmp_path / "SOUL.md").write_text("I am Helix.", encoding="utf-8")
+        with patch("core.context_engine.get_config", return_value=cfg):
+            from core.context_engine import build_system_prompt
+            prompt = build_system_prompt(is_new_session=True)
+        assert "I am Helix." in prompt
+        assert "## Persona:" not in prompt
+        assert "## Today's Mood" not in prompt
+
+    def test_resumed_session_still_empty(self, tmp_path):
+        cfg = self._workspace(tmp_path)
+        with patch("core.context_engine.get_config", return_value=cfg):
+            from core.context_engine import build_system_prompt
+            assert build_system_prompt(is_new_session=False) == ""
+            assert build_system_prompt(is_new_session=False, persona="usagi") == ""
