@@ -8,6 +8,7 @@ Status indicators: thinking... → working on it... → reply.
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -36,6 +37,13 @@ def _derive_routing(is_private: bool, sender_id: str, channel_id: str) -> tuple[
     if is_private or cfg.session.guild_routing != "shared-channel":
         return sender_id, False
     return f"chan:{channel_id}", True
+
+
+def _attribute(content: str, sender_name: str) -> str:
+    """Prefix EVERY line with a sanitized speaker label so embedded
+    "[Name]:" lines in message bodies cannot impersonate other speakers."""
+    label = re.sub(r"[\[\]:]", "", sender_name).strip() or "user"
+    return "\n".join(f"[{label}]: {line}" for line in content.splitlines() or [""])
 
 
 class DiscordAdapter(ChannelAdapter):
@@ -242,7 +250,7 @@ class DiscordAdapter(ChannelAdapter):
         # Speaker attribution in shared sessions — the model needs to know
         # who is talking when several people share one conversation.
         if is_shared:
-            clean_content = f"[{sender_name}]: {clean_content}"
+            clean_content = _attribute(clean_content, sender_name)
 
         # ── File attachment handling ──
         file_path = None
@@ -451,10 +459,18 @@ class DiscordAdapter(ChannelAdapter):
                 can_manage_session=can_manage,
             )
             if not handled:
-                # Agent-handled (e.g. ask-family): wrap and run with attribution.
+                # Agent-handled (e.g. ask-family): wrap, sanitize, then run with attribution.
                 wrapped = wrap_agent_slash(command_str)
+                wrapped, warnings = sanitize_for_context(wrapped)
+                if warnings:
+                    for w in warnings:
+                        logger.warning(f"[INJECTION] Discord native {sender_id}: {w}")
+                        if self.audit_logger:
+                            self.audit_logger.log("injection_detected", channel="discord", sender_id=sender_id, warning=w, content_preview=command_str[:200])
+                    await send_fn("⚠️ Message blocked: potential prompt injection detected.")
+                    return
                 if is_shared:
-                    wrapped = f"[{sender_name}]: {wrapped}"
+                    wrapped = _attribute(wrapped, sender_name)
                 response_parts = []
                 async for chunk in self.agent_loop.run(
                     channel, peer, wrapped, allow_bash=allow_bash, persona=persona,

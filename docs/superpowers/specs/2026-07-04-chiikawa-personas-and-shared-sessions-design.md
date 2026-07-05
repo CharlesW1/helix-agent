@@ -229,3 +229,13 @@ Extend `tests/test_helix.py`:
   routing refinement.
 - `V_EMOJI` / "V is typing" naming leftovers from a previous agent name —
   cosmetic, not churned in this change.
+- Residual shared-session risk (recorded at final review): non-owner messages
+  share context with the owner's Bash-enabled turns; attribution is
+  line-prefixed and label-sanitized, but member-planted instructions remain a
+  social-engineering vector until the admin-list work lands.
+- `/stop` is deliberately not owner-gated in shared sessions (spec'd list
+  kept as-is); revisit with the admin list.
+- `/memory` and `/session` output in shared guild channels exposes personal
+  context to all allowlisted members; consider gating or ephemeral replies.
+- Telegram/web do not support guest ask-personas; commands fall through to
+  "Unknown command" there by design (parity is a possible fast-follow).

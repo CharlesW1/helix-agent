@@ -79,10 +79,20 @@ async def handle_slash(
     cfg = get_config()
 
     ask_parsed = parse_ask_command(cmd)
-    is_ask_reset = ask_parsed is not None and args.strip().lower() in ("reset", "new", "clear")
+    # Ask-family commands are only honored when the caller has already
+    # namespaced the channel for this exact suffix (e.g. "discord_guild:ask-usagi").
+    # Discord does this for every ask-family command; Telegram only namespaces
+    # bare "/ask", and the web adapter never namespaces at all — so on those
+    # channels a discovered-but-non-namespaced ask command must NOT be treated
+    # as ask-family (it falls through to the unknown-command reply below).
+    ask_in_namespace = ask_parsed is not None and channel.endswith(":" + ask_parsed[0])
+    is_ask_reset = ask_in_namespace and args.strip().lower() in ("reset", "new", "clear")
 
     # ── Owner gating for shared (multi-user) sessions ──────────────────────
-    if (cmd in MANAGE_COMMANDS or is_ask_reset) and not can_manage_session:
+    # "/model" with no args is read-only (it only displays the current model
+    # + roster) — gate it only when args are present (an actual model switch).
+    is_gated_manage_command = cmd in MANAGE_COMMANDS and not (cmd == "/model" and not args)
+    if (is_gated_manage_command or is_ask_reset) and not can_manage_session:
         await send_fn("⛔ Only the owner can manage the shared session in this channel.")
         return True
 
@@ -95,10 +105,19 @@ async def handle_slash(
 
     # ── /help ──────────────────────────────────────────────────────────────
     if cmd == "/help":
-        guests = guest_personas(_personas_dir())
+        # Guest ask-personas and the "/ask... reset" convenience line only
+        # apply where the ask-family namespace gate above actually honors
+        # them today — Discord namespaces every ask-family command; Telegram
+        # and web do not, so advertising these there would be misleading.
+        is_native_ask_channel = channel.startswith("discord")
+        guests = guest_personas(_personas_dir()) if is_native_ask_channel else {}
         guest_lines = "".join(
             f"`/ask-{p.name} <question>` — Ask {p.display_name} {p.emoji} (novelty persona, own session)\n"
             for p in guests.values()
+        )
+        ask_reset_line = (
+            "`/ask... reset` — Reset that ask session (separate from main session)\n"
+            if is_native_ask_channel else ""
         )
         await send_fn(
             "**Helix Commands**\n"
@@ -111,7 +130,7 @@ async def handle_slash(
             "`/think [deep]` — Deep reasoning mode\n"
             "`/ask <question>` — Ask a question, get an immediate reply (own session)\n"
             + guest_lines +
-            "`/ask... reset` — Reset that ask session (separate from main session)\n"
+            ask_reset_line +
             "`/do <task>` — Execute a task\n"
             "`/remember <text>` — Save to memory\n"
             "`/forget <text>` — Remove from memory\n"
@@ -288,7 +307,7 @@ async def handle_slash(
         if not args.strip():
             await send_fn("Usage: `/queue <prompt>` — adds a background task.\nExample: `/queue summarize all my notes from this week`")
             return True
-        task = await _queue_manager.add_task(args.strip(), channel, peer)
+        task = await _queue_manager.add_task(args.strip(), channel, peer, allow_bash=allow_bash)
         if task is None:
             await send_fn("⚠️ Queue is full (max 50 pending tasks). Use `/tasks clear` to free up space.")
         else:
@@ -440,7 +459,9 @@ async def handle_slash(
             return True
 
     # ── Agent-handled commands: wrap and pass through ──────────────────────
-    if cmd in AGENT_COMMANDS or ask_parsed is not None:
+    # A discovered-but-non-namespaced ask command (Telegram/web) falls through
+    # to the unknown-command reply below rather than being routed as agent text.
+    if cmd in AGENT_COMMANDS or ask_in_namespace:
         return False  # Let caller route with modified message
 
     # Unknown slash command

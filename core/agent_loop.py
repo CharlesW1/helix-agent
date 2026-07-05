@@ -49,13 +49,12 @@ class AgentLoop:
         allow_bash=False omits the Bash tool — used for non-owner senders.
         """
         get_config()
-        session = await self.session_manager.get_or_create(channel, peer)
-        session_id = session["session_id"]
-        model_id = model_override or session["model"]
-        claude_session_id = session.get("claude_session_id")
-        is_new_session = claude_session_id is None
-
-        async with self._get_lock(session_id):
+        async with self._get_lock(f"{channel}:{peer}"):
+            session = await self.session_manager.get_or_create(channel, peer)
+            session_id = session["session_id"]
+            model_id = model_override or session["model"]
+            claude_session_id = session.get("claude_session_id")
+            is_new_session = claude_session_id is None
             try:
                 system = build_system_prompt(is_new_session=is_new_session, persona=persona)
 

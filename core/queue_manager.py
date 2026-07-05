@@ -26,7 +26,6 @@ from typing import Optional
 import aiosqlite
 
 from core.config import get_config
-from security.auth import is_owner_sender
 
 logger = logging.getLogger("helix.queue")
 
@@ -99,12 +98,17 @@ CREATE TABLE IF NOT EXISTS task_queue (
     completed_at REAL,
     result       TEXT,
     summary      TEXT,
-    error        TEXT
+    error        TEXT,
+    allow_bash   INTEGER NOT NULL DEFAULT 0
 );
 """
 
 _CREATE_IDX = """
 CREATE INDEX IF NOT EXISTS idx_queue_status ON task_queue (status, created_at);
+"""
+
+_MIGRATE_ADD_ALLOW_BASH = """
+ALTER TABLE task_queue ADD COLUMN allow_bash INTEGER NOT NULL DEFAULT 0;
 """
 
 
@@ -128,6 +132,16 @@ class QueueManager:
         self._db.row_factory = aiosqlite.Row
         await self._db.execute(_CREATE_TABLE)
         await self._db.execute(_CREATE_IDX)
+        # Migration — add allow_bash if the table predates this column.
+        # Catch only OperationalError (SQLite's "duplicate column" signal) and
+        # log everything else so real schema problems are not silently swallowed.
+        try:
+            await self._db.execute(_MIGRATE_ADD_ALLOW_BASH)
+        except sqlite3.OperationalError:
+            pass  # Column already exists — expected on subsequent starts
+        except Exception as exc:
+            logger.error(f"Unexpected migration error: {exc}", exc_info=True)
+            raise
         await self._db.commit()
         self._processor_task = asyncio.create_task(
             self._process_loop(), name="helix-queue-processor"
@@ -158,8 +172,15 @@ class QueueManager:
         channel: str,
         peer: str,
         model: Optional[str] = None,
+        allow_bash: bool = False,
     ) -> Optional[dict]:
-        """Enqueue a new task. Returns the task dict or None if queue is full."""
+        """Enqueue a new task. Returns the task dict or None if queue is full.
+
+        allow_bash is captured at enqueue time (computed per-sender by the
+        caller) and stored with the task — NOT recomputed later via
+        is_owner_sender(), since shared-peer routing (chan:<id>) means the
+        channel/peer alone no longer identify the original sender at run time.
+        """
         async with self._lock:
             async with self._db.execute(
                 "SELECT COUNT(*) AS n FROM task_queue WHERE status='pending'"
@@ -173,9 +194,9 @@ class QueueManager:
             now = datetime.utcnow().timestamp()
             await self._db.execute(
                 """INSERT INTO task_queue
-                   (id, prompt, channel, peer, model, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
-                (task_id, prompt, channel, peer, model, now),
+                   (id, prompt, channel, peer, model, status, created_at, allow_bash)
+                   VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                (task_id, prompt, channel, peer, model, now, int(allow_bash)),
             )
             await self._db.commit()
 
@@ -279,7 +300,7 @@ class QueueManager:
         wrapped_prompt = _wrap_prompt(task["prompt"])
 
         try:
-            allow_bash = is_owner_sender(task["channel"], task["peer"])
+            allow_bash = bool(task["allow_bash"])
             result = await self._agent_loop._collect(
                 "queue", task["id"], wrapped_prompt, model, allow_bash=allow_bash
             )
