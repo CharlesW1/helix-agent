@@ -32,6 +32,34 @@ except ImportError:
     _HAS_REAL_FASTAPI = False
 
 # ---------------------------------------------------------------------------
+# Import real discord.py BEFORE the discord stub section runs, for the same
+# reason as FastAPI above: the stub guard only fires if "discord" isn't
+# already in sys.modules. channels.discord_adapter imports real symbols
+# (Message, DMChannel, app_commands, ChannelType, ...) off the module, so
+# tests that import it need the real package, not the empty stub.
+# ---------------------------------------------------------------------------
+try:
+    import discord as _real_discord  # noqa: F401
+    _HAS_REAL_DISCORD = True
+except ImportError:
+    _HAS_REAL_DISCORD = False
+
+# ---------------------------------------------------------------------------
+# Import the real security.auth BEFORE the "security" stub section runs, for
+# the same reason as FastAPI/discord above: the stub guard below only checks
+# sys.modules, so it would otherwise clobber the real "security" package
+# (making it an empty, path-less module) before is_owner_sender tests or
+# channels.discord_adapter (which does `from security.auth import ...`) can
+# resolve the real submodule. security.auth only depends on core.config, so
+# importing it for real doesn't require argon2/cryptography to be installed.
+# ---------------------------------------------------------------------------
+try:
+    import security.auth as _real_security_auth  # noqa: F401
+    _HAS_REAL_SECURITY_AUTH = True
+except ImportError:
+    _HAS_REAL_SECURITY_AUTH = False
+
+# ---------------------------------------------------------------------------
 # Minimal stubs so we can import project modules without real external deps
 # ---------------------------------------------------------------------------
 
@@ -1341,3 +1369,60 @@ class TestSharedSessionGating:
                 sm, MagicMock(), send,
             )
         assert handled is False  # agent-handled: caller wraps and routes
+
+
+class TestOwnerSenderNamespaces:
+    def _cfg(self, tmp_path, discord_owner=""):
+        from core.config import HelixConfig
+        return HelixConfig(
+            workspace_path=str(tmp_path),
+            discord={"owner_id": discord_owner},
+        )
+
+    def test_namespaced_discord_channel_checks_owner(self, tmp_path):
+        import security.auth as auth
+        cfg = self._cfg(tmp_path, discord_owner="111")
+        with patch("security.auth.get_config", return_value=cfg):
+            assert auth.is_owner_sender("discord_guild:ask", "111") is True
+            assert auth.is_owner_sender("discord_guild:ask", "222") is False
+            assert auth.is_owner_sender("discord_dm:ask-usagi", "222") is False
+
+    def test_no_owner_configured_denies_discord(self, tmp_path):
+        import security.auth as auth
+        cfg = self._cfg(tmp_path, discord_owner="")
+        with patch("security.auth.get_config", return_value=cfg):
+            assert auth.is_owner_sender("discord_dm", "anyone") is False
+
+    def test_internal_channels_still_allowed(self, tmp_path):
+        import security.auth as auth
+        cfg = self._cfg(tmp_path)
+        with patch("security.auth.get_config", return_value=cfg):
+            assert auth.is_owner_sender("cron", "job1") is True
+            assert auth.is_owner_sender("web", "admin") is True
+
+
+class TestDiscordRouting:
+    def _cfg(self, tmp_path, mode="shared-channel"):
+        from core.config import HelixConfig
+        return HelixConfig(workspace_path=str(tmp_path), session={"guild_routing": mode})
+
+    def test_private_always_per_sender(self, tmp_path):
+        from channels.discord_adapter import _derive_routing
+        cfg = self._cfg(tmp_path)
+        with patch("channels.discord_adapter.get_config", return_value=cfg):
+            peer, shared = _derive_routing(True, "42", "999")
+        assert peer == "42" and shared is False
+
+    def test_guild_shared_mode_uses_channel(self, tmp_path):
+        from channels.discord_adapter import _derive_routing
+        cfg = self._cfg(tmp_path)
+        with patch("channels.discord_adapter.get_config", return_value=cfg):
+            peer, shared = _derive_routing(False, "42", "999")
+        assert peer == "chan:999" and shared is True
+
+    def test_guild_per_sender_mode(self, tmp_path):
+        from channels.discord_adapter import _derive_routing
+        cfg = self._cfg(tmp_path, mode="per-sender")
+        with patch("channels.discord_adapter.get_config", return_value=cfg):
+            peer, shared = _derive_routing(False, "42", "999")
+        assert peer == "42" and shared is False

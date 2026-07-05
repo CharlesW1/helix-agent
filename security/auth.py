@@ -85,10 +85,14 @@ def is_owner_sender(channel: str, peer: str) -> bool:
     True if (channel, peer) is the configured owner, or an internal/system
     channel (heartbeat, cron, web admin, etc). Gates Bash tool access — only
     the owner (or trusted internal triggers) get it.
+
+    Matches by prefix so namespaced channels ("discord_guild:ask-usagi")
+    apply the same owner check as their base channel instead of falling
+    through to the internal-channel allow.
     """
     cfg = get_config()
-    if channel in ("discord_dm", "discord_guild"):
+    if channel.startswith(("discord_dm", "discord_guild")):
         return bool(cfg.discord.owner_id) and str(peer) == str(cfg.discord.owner_id)
-    if channel == "telegram":
+    if channel.startswith("telegram"):
         return bool(cfg.telegram.owner_id) and str(peer) == str(cfg.telegram.owner_id)
     return True

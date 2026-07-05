@@ -8,23 +8,34 @@ Status indicators: thinking... → working on it... → reply.
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Optional
 
 import discord
 from discord import Message, DMChannel, app_commands
 
 from channels.base import ChannelAdapter, MessageHandler
-from channels.slash_commands import handle_slash
+from channels.slash_commands import handle_slash, parse_ask_command, wrap_agent_slash
 from security.auth import AuthManager, is_owner_sender
 from security.input_validator import sanitize_for_context
 from security.secrets import get_secret
 from core.config import get_config
 from core.file_handler import validate_file, save_file, cleanup_file, build_file_context
+from core.persona import guest_personas
 
 logger = logging.getLogger("helix.discord")
 
 DEBOUNCE_SECONDS = 1.5
 V_EMOJI = "⚡"
+
+
+def _derive_routing(is_private: bool, sender_id: str, channel_id: str) -> tuple[str, bool]:
+    """Return (peer, is_shared). Shared contexts (guild channels, group DMs)
+    key the session by channel so everyone there shares one conversation."""
+    cfg = get_config()
+    if is_private or cfg.session.guild_routing != "shared-channel":
+        return sender_id, False
+    return f"chan:{channel_id}", True
 
 
 class DiscordAdapter(ChannelAdapter):
@@ -172,12 +183,17 @@ class DiscordAdapter(ChannelAdapter):
             pass
 
         channel = "discord_dm" if is_dm else "discord_guild"
-        peer = sender_id
-        allow_bash = is_owner_sender(channel, peer)
+        peer, is_shared = _derive_routing(is_dm, sender_id, str(message.channel.id))
+        allow_bash = is_owner_sender(channel, sender_id)
+        can_manage = (not is_shared) or is_owner_sender(channel, sender_id)
 
-        # /ask gets its own session, separate from the main conversation
-        if content and content.split(None, 1)[0].lower() == "/ask":
-            channel = f"{channel}:ask"
+        # Ask-family commands get their own session namespace + persona
+        persona = None
+        if content.startswith("/"):
+            parsed = parse_ask_command(content.split(None, 1)[0])
+            if parsed:
+                suffix, persona = parsed
+                channel = f"{channel}:{suffix}"
 
         # ── Harness slash commands: instant response, no status indicators ──
         async def send_slash_reply(text: str) -> None:
@@ -202,11 +218,12 @@ class DiscordAdapter(ChannelAdapter):
                 self.session_manager, self.agent_loop,
                 send_slash_reply,
                 allow_bash=allow_bash,
+                can_manage_session=can_manage,
             )
             if handled:
                 return
             # Agent-handled slash: wrap with framing
-            content = self._wrap_agent_slash(content)
+            content = wrap_agent_slash(content)
 
         # ── Injection check ──
         clean_content, warnings = sanitize_for_context(content)
@@ -221,6 +238,11 @@ class DiscordAdapter(ChannelAdapter):
                 pass
             await message.channel.send("⚠️ Message blocked: potential prompt injection detected.")
             return
+
+        # Speaker attribution in shared sessions — the model needs to know
+        # who is talking when several people share one conversation.
+        if is_shared:
+            clean_content = f"[{sender_name}]: {clean_content}"
 
         # ── File attachment handling ──
         file_path = None
@@ -310,7 +332,9 @@ class DiscordAdapter(ChannelAdapter):
 
         try:
             response_parts = []
-            async for chunk in self.agent_loop.run(channel, peer, clean_content, allow_bash=allow_bash):
+            async for chunk in self.agent_loop.run(
+                channel, peer, clean_content, allow_bash=allow_bash, persona=persona,
+            ):
                 response_parts.append(chunk)
             full_response = "".join(response_parts)
             if full_response.strip() and full_response.strip() != "NO_REPLY":
@@ -367,9 +391,15 @@ class DiscordAdapter(ChannelAdapter):
 
         sender_id = str(interaction.user.id)
         sender_name = str(interaction.user.display_name)
-        is_dm = interaction.guild is None
+        # True 1:1 DM only — group DMs and guild channels are shared contexts.
+        # guild_id (not .guild) is reliable for user-installed apps where the
+        # bot is not a guild member.
+        is_dm = interaction.guild_id is None and (
+            interaction.channel is None
+            or getattr(interaction.channel, "type", None) == discord.ChannelType.private
+        )
 
-        if not is_dm:
+        if interaction.guild_id is not None:
             channel_id = str(interaction.channel_id)
             guild_channels = cfg.discord.guild_channels
             if guild_channels and channel_id not in guild_channels:
@@ -385,12 +415,17 @@ class DiscordAdapter(ChannelAdapter):
             return
 
         channel = "discord_dm" if is_dm else "discord_guild"
-        peer = sender_id
-        allow_bash = is_owner_sender(channel, peer)
+        peer, is_shared = _derive_routing(is_dm, sender_id, str(interaction.channel_id))
+        allow_bash = is_owner_sender(channel, sender_id)
+        can_manage = (not is_shared) or is_owner_sender(channel, sender_id)
 
-        # /ask gets its own session, separate from the main conversation
-        if command_str and command_str.split(None, 1)[0].lower() == "/ask":
-            channel = f"{channel}:ask"
+        # Ask-family commands get their own session namespace + persona
+        persona = None
+        if command_str.startswith("/"):
+            parsed = parse_ask_command(command_str.split(None, 1)[0])
+            if parsed:
+                suffix, persona = parsed
+                channel = f"{channel}:{suffix}"
 
         if self.audit_logger:
             self.audit_logger.log(
@@ -413,14 +448,17 @@ class DiscordAdapter(ChannelAdapter):
                 command_str, channel, peer,
                 self.session_manager, self.agent_loop,
                 send_fn, allow_bash=allow_bash,
+                can_manage_session=can_manage,
             )
             if not handled:
-                # Shouldn't happen for the harness-only commands registered
-                # natively, but fall back to the same agent-handled path the
-                # text interception uses, for safety.
-                wrapped = self._wrap_agent_slash(command_str)
+                # Agent-handled (e.g. ask-family): wrap and run with attribution.
+                wrapped = wrap_agent_slash(command_str)
+                if is_shared:
+                    wrapped = f"[{sender_name}]: {wrapped}"
                 response_parts = []
-                async for chunk in self.agent_loop.run(channel, peer, wrapped, allow_bash=allow_bash):
+                async for chunk in self.agent_loop.run(
+                    channel, peer, wrapped, allow_bash=allow_bash, persona=persona,
+                ):
                     response_parts.append(chunk)
                 full = "".join(response_parts)
                 if full.strip() and full.strip() != "NO_REPLY":
@@ -533,6 +571,36 @@ class DiscordAdapter(ChannelAdapter):
         async def _cmd_ask(interaction: discord.Interaction, question: str):
             await _simple(interaction, f"/ask {question}")
 
+        # ── Dynamic guest persona commands (/ask-usagi, /ask-chiikawa, ...) ──
+        guests = guest_personas(Path(get_config().workspace_path) / "personas")
+
+        def _make_guest_command(gname: str, display: str):
+            @tree.command(name=f"ask-{gname}", description=f"Ask {display} (novelty persona)"[:100])
+            @_everywhere
+            @app_commands.describe(question="What do you want to ask?")
+            async def _cmd_ask_guest(interaction: discord.Interaction, question: str):
+                await self._run_native_command(interaction, f"/ask-{gname} {question}")
+
+        for _gname, _gp in guests.items():
+            _make_guest_command(_gname, _gp.display_name)
+
+        reset_choices = [app_commands.Choice(name="main (/ask)", value="main")] + [
+            app_commands.Choice(name=f"ask-{n}", value=n) for n in guests
+        ]
+
+        @tree.command(name="ask-reset", description="Reset an /ask persona session in this channel")
+        @_everywhere
+        @app_commands.describe(persona="Which ask session to reset")
+        @app_commands.choices(persona=reset_choices)
+        async def _cmd_ask_reset(
+            interaction: discord.Interaction,
+            persona: Optional[app_commands.Choice[str]] = None,
+        ):
+            if persona is None or persona.value == "main":
+                await self._run_native_command(interaction, "/ask reset")
+            else:
+                await self._run_native_command(interaction, f"/ask-{persona.value} reset")
+
         # allowed_installs/allowed_contexts decorators don't work on subcommands
         # (a Discord API limitation) — must be set on the Group itself instead.
         tasks_group = app_commands.Group(
@@ -556,21 +624,3 @@ class DiscordAdapter(ChannelAdapter):
             await _simple(interaction, f"/tasks cancel {task_id}")
 
         tree.add_command(tasks_group)
-
-    def _wrap_agent_slash(self, command_str: str) -> str:
-        parts = command_str.split(None, 1)
-        cmd = parts[0].lower()
-        args = parts[1] if len(parts) > 1 else ""
-
-        if cmd == "/think":
-            level = args or "normal"
-            return f"[Deep thinking mode: {level}] Please think carefully and thoroughly about the following, then provide your response."
-        elif cmd == "/do":
-            return f"[Task request] Please complete the following task:\n\n{args}"
-        elif cmd == "/remember":
-            return f"[Memory request] Please save the following to your memory:\n\n{args}"
-        elif cmd == "/forget":
-            return f"[Memory request] Please remove the following from your memory if you have it:\n\n{args}"
-        elif cmd == "/ask":
-            return args
-        return command_str
