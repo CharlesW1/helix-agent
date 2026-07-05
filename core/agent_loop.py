@@ -41,6 +41,7 @@ class AgentLoop:
         user_message: str,
         model_override: Optional[str] = None,
         allow_bash: bool = True,
+        persona: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Main agent turn. Yields response text.
@@ -56,7 +57,7 @@ class AgentLoop:
 
         async with self._get_lock(session_id):
             try:
-                system = build_system_prompt(is_new_session=is_new_session)
+                system = build_system_prompt(is_new_session=is_new_session, persona=persona)
 
                 # Inject context from previous session if a model switch just happened
                 if is_new_session:

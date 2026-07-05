@@ -61,7 +61,7 @@ async def _invoke(
 ) -> Tuple[str, str]:
     """
     Run claude -p with the given session flags.
-    Returns (response_text, session_id_used).
+    Returns (response_text, session_id_used, usage_dict).
     """
     # Scope file tools to the project directory only — Glob does not honor
     # path specifiers (it falls back to a blanket allow), so it's omitted

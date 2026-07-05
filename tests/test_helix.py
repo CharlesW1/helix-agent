@@ -1164,3 +1164,42 @@ class TestPersonaContextEngine:
             from core.context_engine import build_system_prompt
             assert build_system_prompt(is_new_session=False) == ""
             assert build_system_prompt(is_new_session=False, persona="usagi") == ""
+
+
+class TestAgentLoopPersona:
+    @pytest.mark.anyio
+    async def test_persona_passed_to_context_engine(self):
+        from core.agent_loop import AgentLoop
+
+        captured = {}
+
+        def fake_build(is_new_session=True, persona=None):
+            captured["persona"] = persona
+            captured["is_new"] = is_new_session
+            return "SYSTEM"
+
+        async def fake_call_claude(**kwargs):
+            return ("hi there", "sess-abc", {})
+
+        sm = MagicMock()
+        sm.get_or_create = AsyncMock(return_value={
+            "session_id": "s1", "model": "claude-sonnet-4-6", "claude_session_id": None,
+        })
+        sm.pop_pending_context = AsyncMock(return_value=None)
+        sm.set_claude_session_id = AsyncMock()
+        sm.append_message = AsyncMock()
+        sm.update_activity = AsyncMock()
+
+        loop_ = AgentLoop(sm)
+        with (
+            patch("core.agent_loop.build_system_prompt", fake_build),
+            patch("core.agent_loop.call_claude", fake_call_claude),
+            patch("core.agent_loop.get_config"),
+        ):
+            out = [c async for c in loop_.run(
+                "discord_guild:ask-usagi", "chan:1", "hi", persona="usagi"
+            )]
+
+        assert captured["persona"] == "usagi"
+        assert captured["is_new"] is True
+        assert out == ["hi there"]
