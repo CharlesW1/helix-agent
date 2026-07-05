@@ -1426,3 +1426,16 @@ class TestDiscordRouting:
         with patch("channels.discord_adapter.get_config", return_value=cfg):
             peer, shared = _derive_routing(False, "42", "999")
         assert peer == "42" and shared is False
+
+
+class TestTemplatePersonas:
+    def test_template_personas_parse(self):
+        from core.persona import discover_personas, guest_personas
+        template = Path(__file__).parent.parent / "workspace-template" / "personas"
+        allp = discover_personas(template)
+        assert set(allp) == {"hachiware", "usagi", "chiikawa"}
+        assert allp["hachiware"].role == "main"
+        assert set(guest_personas(template)) == {"usagi", "chiikawa"}
+        for p in allp.values():
+            assert len(p.accents) >= 6, f"{p.name} needs a real accent pool"
+            assert "## Answering Style" in p.body or "Answering Style" in p.body
