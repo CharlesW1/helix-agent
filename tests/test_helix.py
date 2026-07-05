@@ -941,3 +941,109 @@ class TestWebSocketAuth:
         except Exception:
             rejected = True
         assert rejected, "Expected missing token to be rejected"
+
+
+# ---------------------------------------------------------------------------
+# Persona loader (core/persona.py)
+# ---------------------------------------------------------------------------
+
+PERSONA_FIXTURE = """# Persona: Usagi (うさぎ)
+
+- **Display name:** Usagi
+- **Emoji:** 🐰
+- **Role:** guest
+
+## Character
+
+Chaos rabbit. ウラ！ (ura!)
+
+## Answering Style
+
+Napkins.
+
+## Daily Accents
+
+- Extra-loud day
+- Zoomies day
+- Mysteriously-wise day
+"""
+
+
+class TestPersonaLoader:
+    def _dir(self, tmp_path):
+        d = tmp_path / "personas"
+        d.mkdir()
+        return d
+
+    def test_load_persona_parses_fields(self, tmp_path):
+        from core.persona import load_persona
+        d = self._dir(tmp_path)
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        p = load_persona(d, "usagi")
+        assert p is not None
+        assert p.name == "usagi"
+        assert p.display_name == "Usagi"
+        assert p.emoji == "🐰"
+        assert p.role == "guest"
+        assert p.accents == ("Extra-loud day", "Zoomies day", "Mysteriously-wise day")
+
+    def test_body_excludes_accents_section(self, tmp_path):
+        from core.persona import load_persona
+        d = self._dir(tmp_path)
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        p = load_persona(d, "usagi")
+        assert "Chaos rabbit" in p.body
+        assert "Napkins." in p.body
+        assert "Extra-loud day" not in p.body
+        assert "## Daily Accents" not in p.body
+
+    def test_missing_file_returns_none(self, tmp_path):
+        from core.persona import load_persona
+        assert load_persona(self._dir(tmp_path), "nobody") is None
+
+    def test_defaults_when_metadata_missing(self, tmp_path):
+        from core.persona import load_persona
+        d = self._dir(tmp_path)
+        (d / "momonga.md").write_text("# Persona\n\nJust vibes.\n", encoding="utf-8")
+        p = load_persona(d, "momonga")
+        assert p.display_name == "Momonga"
+        assert p.role == "guest"
+        assert p.emoji == ""
+        assert p.accents == ()
+
+    def test_discover_and_guest_filter(self, tmp_path):
+        from core.persona import discover_personas, guest_personas
+        d = self._dir(tmp_path)
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        (d / "hachiware.md").write_text(
+            "- **Display name:** Hachi\n- **Role:** main\n\n## Character\nCat.\n",
+            encoding="utf-8",
+        )
+        (d / "Bad Name!.md").write_text("- **Role:** guest\n", encoding="utf-8")
+        allp = discover_personas(d)
+        assert set(allp) == {"usagi", "hachiware"}  # invalid stem skipped
+        assert set(guest_personas(d)) == {"usagi"}
+
+    def test_discover_missing_dir_is_empty(self, tmp_path):
+        from core.persona import discover_personas
+        assert discover_personas(tmp_path / "nope") == {}
+
+    def test_pick_accent_deterministic_and_varies(self, tmp_path):
+        from core.persona import load_persona, pick_accent
+        d = self._dir(tmp_path)
+        (d / "usagi.md").write_text(PERSONA_FIXTURE, encoding="utf-8")
+        p = load_persona(d, "usagi")
+        a1 = pick_accent(p, "2026-07-04", "helix")
+        a2 = pick_accent(p, "2026-07-04", "helix")
+        assert a1 == a2
+        assert a1 in p.accents
+        # Across 10 days at least two distinct accents must appear
+        picks = {pick_accent(p, f"2026-07-{d2:02d}", "helix") for d2 in range(1, 11)}
+        assert len(picks) >= 2
+
+    def test_pick_accent_empty_pool_returns_none(self, tmp_path):
+        from core.persona import load_persona, pick_accent
+        d = self._dir(tmp_path)
+        (d / "momonga.md").write_text("# P\n\nNo accents here.\n", encoding="utf-8")
+        p = load_persona(d, "momonga")
+        assert pick_accent(p, "2026-07-04", "helix") is None
