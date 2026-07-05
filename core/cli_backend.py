@@ -58,7 +58,7 @@ async def _invoke(
     session_args: list[str],
     timeout: int,
     allow_bash: bool = True,
-) -> Tuple[str, str]:
+) -> Tuple[str, str, dict]:
     """
     Run claude -p with the given session flags.
     Returns (response_text, session_id_used, usage_dict).
