@@ -67,7 +67,7 @@ tests/fixtures/jobs/*.json|.html # adapter fixtures
 Run: `agy -p --print-timeout 2m "Which model are you exactly? Answer with only the model name."`
 Expected: a reply naming Claude Opus 4.6. If it still names Gemini, check `agy help` / `agy changelog` for a model-selection mechanism added after v1.1.0, and `~/.antigravity/argv.json` for a default-model key.
 
-- [ ] **Step 3: Record the outcome.** Edit this plan: write the working invocation (exact flags or config) here: `AGY_OPUS_INVOCATION = ________`. Task 5's agy backend and the delegation wrapper both use it, and its preflight asserts the model responds as Opus before scoring.
+- [x] **Step 3: Record the outcome.** `AGY_OPUS_INVOCATION = agy --print` — RESOLVED 2026-07-09: the user set **Claude Opus 4.6 (Thinking)** as default via the interactive TUI `/model` command; plain `agy --print` (no `--model` flag) now runs Opus 4.6, verified by identity probe ("State only the exact name of the AI model generating this response." → "Claude Opus 4.6"). Do NOT pass `--model` (unrecognized ids silently fall back to Gemini). The Task 5 preflight identity question must not mention CLI flags in its wording — agy answered a flag-documentation question instead of identifying itself when the prompt contained flag-like text.
 - [ ] **Step 4: STOP if unpinnable.** If no mechanism selects Opus 4.6 in print mode, report to the user and ask whether to (a) delegate/score via `claude -p --model claude-opus-4-6` instead (verifiable), or (b) accept agy's default model. Do not proceed on a silently-wrong model.
 
 ---
