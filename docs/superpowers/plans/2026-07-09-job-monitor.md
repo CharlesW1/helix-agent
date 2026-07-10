@@ -17,13 +17,13 @@
 ## Global Constraints
 
 - Everything async on one event loop: **no `requests`, no `subprocess.run`, no blocking sqlite3** in runtime code — `httpx.AsyncClient`, `asyncio.create_subprocess_exec`, `aiosqlite` only.
-- Job descriptions are untrusted web content: scoring subprocesses MUST run with a no-tools boundary; UI renders them via text bindings only (`x-text`, never `x-html`); adapters strip descriptions to plain text at ingestion.
+- Job descriptions are untrusted web content: scoring subprocesses MUST run with a no-tools boundary; UI renders them via text bindings only (`x-text`, never `x-html`); adapters strip descriptions to plain text at ingestion. `agy --sandbox` is acceptable for trusted coding and adapter-exploration work, but is prohibited for scoring job descriptions because it permits filesystem reads.
 - Never hold a DB transaction open across a network fetch or LLM call.
 - `external_id` derives only from the source's immutable requisition/job id.
 - All new web routes use `dependencies=[Depends(require_auth)]` (defined in `web/app.py:140`); static routes registered before parameterized ones.
 - Cron parsing always passes the timezone: `CronTrigger.from_crontab(expr, timezone=cfg.timezone)`.
 - Tests: `python3 -m pytest tests/ -v` from repo root, using the repo venv (`source .venv/bin/activate`). New tests live in `tests/test_jobs.py` + `tests/fixtures/jobs/`. No live network or LLM calls in tests.
-- Config defaults (from spec): `enabled=False`, `schedule="0 1 * * *"`, `score_threshold=70`, `scorer_backend="agy"`, `scorer_model` = pinned Opus 4.6 id from Task 0, `max_scored_per_run=30`, `resume_path="~/.helix/workspace/jobs/resume.md"`.
+- Config defaults: `enabled=False`, `schedule="0 1 * * *"`, `score_threshold=70`, `scorer_backend="claude"`, `scorer_model` = the configured Claude scorer model, `max_scored_per_run=30`, `resume_path="~/.helix/workspace/jobs/resume.md"`. The previous `agy` default was rejected by the Task 5 no-tools verification.
 - Work on branch `job-monitor` (already exists). Commit after every green test cycle with `Co-Authored-By` trailer per repo convention.
 
 ## File Structure
@@ -616,7 +616,7 @@ class GoogleCareersAdapter:
 - Create: `docs/superpowers/runbooks/onboard-company.md`
 
 **Interfaces:** none (documentation). Content requirements come from the spec section "Company onboarding runbook" — copy its 6 steps and guardrails into a standalone, context-free document. The runbook MUST state, verbatim requirements:
-- Delegation policy: exploration steps 1–3 run via `agy` on Gemini 3.1 Pro when possible (`agy -p --sandbox <step prompt>`), orchestrator verifies endpoint/fixture before writing code.
+- Delegation policy: exploration steps 1–3 may run via `agy` on Gemini 3.1 Pro when possible (`agy -p --sandbox <step prompt>`), orchestrator verifies endpoint/fixture before writing code. This is for trusted coding/exploration context only; never pass untrusted job descriptions to `agy` for scoring.
 - Stop rules: auth walls, CAPTCHA, signed/expiring URLs → stop and report; never bypass access controls.
 - Every adapter declares `allowed_hosts`, bounded requests per run, and a typed `config_schema`; check robots.txt for every path the adapter touches and record findings in the adapter docstring.
 - Source preference order: documented JSON API → stable undocumented JSON → server-rendered/embedded page data.
@@ -987,8 +987,8 @@ class JobsConfig(BaseModel):
     enabled: bool = False
     schedule: str = "0 1 * * *"          # interpreted in HelixConfig.timezone
     score_threshold: int = 70
-    scorer_backend: str = "agy"          # contingent on Task 5 Step 5 no-tools check
-    scorer_model: str = "REPLACE-WITH-TASK-0-PINNED-ID"
+    scorer_backend: str = "claude"       # agy sandbox permits filesystem reads
+    scorer_model: str = "REPLACE-WITH-CLAUDE-SCORER-MODEL"
     max_scored_per_run: int = 30
     resume_path: str = "~/.helix/workspace/jobs/resume.md"
 ```
@@ -1206,5 +1206,5 @@ Copy the same stub to `~/.helix/workspace/jobs/resume.md` if absent.
 ## Self-Review Notes
 
 - Spec coverage: store/close-rule/digest-selection (T1), ATS adapters + registry + typed configs + allowed hosts (T2), Google first-page policy (T3), runbook (T4), scorer backends + no-tools + preflight + cap + batching (T5), confirmed-send digest + chunking + overflow (T6), run orchestration + isolation + lock (T7), config + native scheduling + timezone (T8), full API incl. reschedule/test-fetch/409 (T9), UI panels + error surfacing + x-text XSS rule (T10), resume profile + TOOLS.md + e2e (T11). Deferred by spec: tailoring, tracker, contacts (Phases 2–3).
-- Known open items carried into tasks: Task 0 agy model pinning (blocks delegation and the agy scorer default); Task 5 Step 5 agy no-tools check (may flip scorer default to claude per spec contingency).
+- Known decision: `agy` remains approved for trusted coding and adapter-exploration delegation, but is prohibited as the job-description scorer. The default scorer is `claude`, which uses an explicit text-only tool lockdown.
 - Type consistency: `FetchResult(jobs, complete, warnings)`, `store` method names, `get_backend`, `score_pending`, `send_digest`, `init_jobs_web` are referenced identically across tasks.
