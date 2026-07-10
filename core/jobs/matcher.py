@@ -133,7 +133,7 @@ async def score_pending(store, cfg, resume_text: str) -> dict:
             if item:
                 await store.save_score(j["id"], item["score"], item.get("rationale", ""),
                                        item.get("missing_skills", ""),
-                                       f"{backend.name}:{cfg.scorer_model}",
+                                       f"{cfg.scorer_backend}:{cfg.scorer_model}",
                                        PROMPT_VERSION, resume_hash)
                 scored += 1
     return {"scored": scored, "failed": failed}
