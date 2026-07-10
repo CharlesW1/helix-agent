@@ -44,4 +44,6 @@ class GreenhouseAdapter:
                 ))
             except (KeyError, TypeError, AttributeError) as exc:
                 warnings.append(f"skipped malformed entry: {exc!r}")
+        if not jobs:
+            return FetchResult(jobs=[], complete=False, warnings=warnings + ['empty payload — treated as incomplete to avoid mass-closing; verify board manually if persistent'])
         return FetchResult(jobs=jobs, complete=True, warnings=warnings)

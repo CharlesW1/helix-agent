@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import tempfile
+import os
 
 from core import cli_backend
 
@@ -82,28 +83,44 @@ class CodexBackend:
         prompt = SYSTEM_PROMPT + "\n\n" + build_user_message(resume_text, jobs)
         with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
             outfile = f.name
-        cmd = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check",
-               "-m", model, "-o", outfile, prompt]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        await asyncio.wait_for(proc.communicate(), timeout=360)
-        from pathlib import Path
-        return parse_scores(Path(outfile).read_text(errors="replace"))
+        try:
+            cmd = ["codex", "exec", "-s", "read-only", "--skip-git-repo-check",
+                   "-m", model, "-o", outfile, prompt]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=360)
+            if proc.returncode != 0:
+                logger.error(f"Codex backend failed: {err.decode(errors='replace')[:200]}")
+                return None
+            from pathlib import Path
+            return parse_scores(Path(outfile).read_text(errors="replace"))
+        finally:
+            try:
+                os.unlink(outfile)
+            except OSError:
+                pass
 
 
+SAFE_BACKENDS = frozenset({"claude"})
+
+# AgyBackend and CodexBackend excluded from SAFE_BACKENDS because the agy sandbox
+# check failed (it observed filesystem reads, so it's not a true no-tools boundary).
 _BACKENDS = {"claude": ClaudeBackend(), "agy": AgyBackend(), "codex": CodexBackend()}
 
 
-def get_backend(name: str):
+def get_backend(name: str, allow_unsafe: bool = False):
     if name not in _BACKENDS:
         raise KeyError(f"unknown scorer backend {name!r}; available: {sorted(_BACKENDS)}")
+    if name not in SAFE_BACKENDS and not allow_unsafe:
+        raise RuntimeError(f"Backend {name!r} is unsafe (not in SAFE_BACKENDS).")
     return _BACKENDS[name]
 
 
-async def score_pending(store, cfg, resume_text: str) -> dict:
+async def score_pending(store, cfg, resume_text: str, resolved_model: str = None) -> dict:
+    resolved_model = resolved_model or cfg.scorer_model
     backend = get_backend(cfg.scorer_backend)
-    await backend.preflight(cfg.scorer_model)
+    await backend.preflight(resolved_model)
     resume_hash = hashlib.sha256(resume_text.encode()).hexdigest()[:16]
     pending = await store.unscored_jobs(cfg.max_scored_per_run)
     scored = failed = 0
@@ -117,23 +134,30 @@ async def score_pending(store, cfg, resume_text: str) -> dict:
     if batch:
         batches.append(batch)
     for batch in batches:
-        items = await backend.score_batch(cfg.scorer_model, resume_text, batch)
+        items = await backend.score_batch(resolved_model, resume_text, batch)
         if items is None:   # batch parse failure -> per-job fallback
             items = []
-            for j in batch:
-                single = await backend.score_batch(cfg.scorer_model, resume_text, [j])
+            
+        by_id = {i["job_id"]: i for i in items}
+        for j in batch:
+            item = by_id.get(j["id"])
+            if not item:
+                # Omitted from batch (or batch parse failed) -> fallback to single score
+                single = await backend.score_batch(resolved_model, resume_text, [j])
                 if single:
-                    items.extend(single)
+                    item = single[0]
+                    items.append(item)
+                    by_id[item["job_id"]] = item
                 else:
                     await store.record_score_failure(j["id"], "unparseable scorer output")
                     failed += 1
-        by_id = {i["job_id"]: i for i in items}
+
         for j in batch:
             item = by_id.get(j["id"])
             if item:
                 await store.save_score(j["id"], item["score"], item.get("rationale", ""),
                                        item.get("missing_skills", ""),
-                                       f"{cfg.scorer_backend}:{cfg.scorer_model}",
+                                       f"{cfg.scorer_backend}:{resolved_model}",
                                        PROMPT_VERSION, resume_hash)
                 scored += 1
     return {"scored": scored, "failed": failed}

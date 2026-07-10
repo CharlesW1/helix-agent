@@ -154,8 +154,8 @@ class JobStore:
             if row:
                 await self._db.execute(
                     "UPDATE jobs SET last_seen_at=?, misses=0, closed_at=NULL,"
-                    " title=?, url=?, location=?, department=? WHERE id=?",
-                    (now, j.title, j.url, j.location, j.department, row["id"]))
+                    " title=?, url=?, location=?, department=?, description=?, posted_at=?, raw_json=? WHERE id=?",
+                    (now, j.title, j.url, j.location, j.department, j.description, j.posted_at, j.raw_json, row["id"]))
             else:
                 await self._db.execute(
                     "INSERT INTO jobs (company_id, external_id, title, url, description,"
@@ -267,6 +267,9 @@ class JobStore:
         company_id: int | None = None,
         user_state: str | None = None,
         include_closed: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+        min_score: int | None = None,
     ) -> list[dict]:
         clauses, params = [], []
         if not include_closed:
@@ -277,11 +280,17 @@ class JobStore:
         if user_state is not None:
             clauses.append("j.user_state = ?")
             params.append(user_state)
+        if min_score is not None:
+            clauses.append("s.score >= ?")
+            params.append(min_score)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        
+        params.extend([limit, offset])
         cur = await self._db.execute(
             f"SELECT j.*, s.score, s.rationale, s.missing_skills, s.model "
             f"FROM jobs j LEFT JOIN scores s ON j.id = s.job_id{where} "
-            f"ORDER BY j.first_seen_at DESC",
+            f"ORDER BY j.first_seen_at DESC, j.id DESC "
+            f"LIMIT ? OFFSET ?",
             params,
         )
         rows = await cur.fetchall()
@@ -289,7 +298,8 @@ class JobStore:
 
     async def get_job(self, job_id: int) -> dict | None:
         cur = await self._db.execute(
-            "SELECT j.*, s.score, s.rationale, s.missing_skills, s.model "
+            "SELECT j.*, s.score, s.rationale, s.missing_skills, s.model, "
+            "s.attempts, s.last_error "
             "FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
             "WHERE j.id = ?",
             (job_id,),

@@ -337,7 +337,7 @@ import types
 
 def make_jobs_cfg(**overrides):
     cfg = types.SimpleNamespace(
-        scorer_backend="agy",
+        scorer_backend="claude",
         scorer_model="Claude Opus 4.6 (Thinking)",
         max_scored_per_run=30,
     )
@@ -559,3 +559,78 @@ def test_jobs_config_defaults():
     assert cfg.jobs.score_threshold == 70
     assert cfg.jobs.scorer_backend == "claude"
     assert cfg.jobs.max_scored_per_run == 30
+
+@pytest.mark.asyncio
+async def test_get_backend_rejects_unsafe_backends():
+    from core.jobs.matcher import get_backend
+    with pytest.raises(RuntimeError):
+        get_backend("agy")
+    with pytest.raises(RuntimeError):
+        get_backend("codex")
+    backend = get_backend("claude")
+    assert backend.name == "claude"
+
+@pytest.mark.asyncio
+async def test_empty_payload_is_incomplete(store):
+    from core.jobs.adapters import get_adapter
+    ad = get_adapter("greenhouse")
+    client = FakeClient({"jobs": []})
+    res = await ad.fetch({"slug": "test"}, client)
+    assert res.complete is False
+    assert len(res.warnings) == 1 and "empty payload" in res.warnings[0]
+    
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    jobs_before = await store.list_jobs(include_closed=True)
+    assert jobs_before[0]["misses"] == 0
+    # sync empty, should not increment misses because it's incomplete
+    await store.sync_jobs(cid, res)
+    jobs_after = await store.list_jobs(include_closed=True)
+    assert jobs_after[0]["misses"] == 0
+
+@pytest.mark.asyncio
+async def test_sync_refreshes_description_on_reappearance(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    j1 = make_job(cid, "r1", description="old")
+    await store.sync_jobs(cid, FetchResult([j1], True, []))
+    j1.description = "new description"
+    j1.posted_at = "2024"
+    j1.raw_json = '{"new": true}'
+    await store.sync_jobs(cid, FetchResult([j1], True, []))
+    jobs = await store.list_jobs(include_closed=True)
+    assert jobs[0]["description"] == "new description"
+    assert jobs[0]["posted_at"] == "2024"
+    assert jobs[0]["raw_json"] == '{"new": true}'
+
+@pytest.mark.asyncio
+async def test_omitted_batch_ids_fall_back_then_record_failure(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1"), make_job(cid, "r2")], True, []))
+    backend = AsyncMock()
+    backend.name = "claude"
+    backend.preflight.return_value = None
+    # batch scores r1 but omits r2. fallback for r2 also returns empty
+    backend.score_batch.side_effect = [
+        [{"job_id": 1, "score": 90}], # batch result (r1 is id 1)
+        []                            # single fallback for r2 (id 2) returns empty
+    ]
+    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test")
+    with patch("core.jobs.matcher.get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume")
+    assert out["scored"] == 1
+    assert out["failed"] == 1
+    j2 = await store.get_job(2)
+    assert j2["score"] is None
+    assert j2["attempts"] == 1
+    assert j2["last_error"] == "unparseable scorer output"
+
+@pytest.mark.asyncio
+async def test_list_jobs_pagination(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    jobs = [make_job(cid, f"r{i}") for i in range(5)]
+    await store.sync_jobs(cid, FetchResult(jobs, True, []))
+    paginated = await store.list_jobs(limit=2, offset=2)
+    assert len(paginated) == 2
+    # order is first_seen_at DESC, id DESC
+    assert paginated[0]["id"] == 3
+    assert paginated[1]["id"] == 2

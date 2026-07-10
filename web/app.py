@@ -595,43 +595,50 @@ async def _execute_cron(cron_id: str):
 
 @app.get("/api/jobs", dependencies=[Depends(require_auth)])
 async def list_jobs(company: int | None = None, min_score: int | None = None,
-                    user_state: str | None = None, include_closed: bool = False):
+                    user_state: str | None = None, include_closed: bool = False,
+                    limit: int = 100, offset: int = 0):
     _jobs_ready()
-    jobs = await _job_store.list_jobs(company, user_state, include_closed)
-    if min_score is not None:
-        jobs = [job for job in jobs if (job.get("score") or 0) >= min_score]
+    limit = min(max(limit, 1), 500)
+    jobs = await _job_store.list_jobs(company, user_state, include_closed, limit, offset, min_score)
     return jobs
 
 
 @app.get("/api/jobs/status", dependencies=[Depends(require_auth)])
 async def jobs_status():
     _jobs_ready()
+    from core.jobs.matcher import SAFE_BACKENDS, _BACKENDS
     cfg = get_config()
     scheduled = _scheduler.get_job("job_monitor") if _scheduler else None
     return {"enabled": cfg.jobs.enabled, "schedule": cfg.jobs.schedule,
             "next_run": scheduled.next_run_time.isoformat() if scheduled and scheduled.next_run_time else None,
             "last_run": _job_service.last_run, "running": _job_service.running,
             "companies": await _job_store.list_companies(),
-            "unscored": len(await _job_store.unscored_jobs(10000))}
+            "unscored": len(await _job_store.unscored_jobs(10000)),
+            "safe_backends": sorted(SAFE_BACKENDS),
+            "blocked_backends": sorted(set(_BACKENDS) - SAFE_BACKENDS)}
 
 
 @app.get("/api/jobs/settings", dependencies=[Depends(require_auth)])
 async def get_jobs_settings():
     from core.jobs.adapters import ADAPTERS
+    from core.jobs.matcher import SAFE_BACKENDS
     cfg = get_config()
     return {**cfg.jobs.model_dump(), "adapters": sorted(ADAPTERS),
-            "backends": ["claude", "codex", "agy"]}
+            "backends": sorted(SAFE_BACKENDS)}
 
 
 @app.put("/api/jobs/settings", dependencies=[Depends(require_auth)])
 async def put_jobs_settings(body: dict):
     from apscheduler.triggers.cron import CronTrigger
+    from core.jobs.matcher import SAFE_BACKENDS
     cfg = get_config()
     schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
     try:
         trigger = CronTrigger.from_crontab(schedule, timezone=cfg.timezone)
     except Exception as exc:
         raise HTTPException(422, f"Invalid cron expression: {exc}")
+    if "scorer_backend" in body and body["scorer_backend"] not in SAFE_BACKENDS:
+        raise HTTPException(422, f"scorer_backend must be one of {sorted(SAFE_BACKENDS)}")
     for field in ("enabled", "score_threshold", "scorer_backend", "scorer_model", "max_scored_per_run", "resume_path"):
         if field in body:
             setattr(cfg.jobs, field, body[field])
@@ -674,7 +681,12 @@ async def add_job_company(body: dict):
 
 @app.patch("/api/jobs/companies/{company_id}", dependencies=[Depends(require_auth)])
 async def update_job_company(company_id: int, body: dict):
-    _jobs_ready(); await _job_store.update_company(company_id, **body); return {"status": "ok"}
+    _jobs_ready()
+    try:
+        await _job_store.update_company(company_id, **body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"status": "ok"}
 
 
 @app.delete("/api/jobs/companies/{company_id}", dependencies=[Depends(require_auth)])

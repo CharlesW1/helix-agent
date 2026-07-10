@@ -40,7 +40,7 @@ class JobMonitorService:
             jobs_cfg = cfg.jobs
             summary = {
                 "started_at": _now(), "fetched": 0, "new_jobs": 0,
-                "scored": 0, "failed": 0, "sent": 0, "errors": [],
+                "scored": 0, "failed": 0, "sent": 0, "errors": [], "warnings": [],
             }
 
             async with httpx.AsyncClient() as client:
@@ -56,7 +56,7 @@ class JobMonitorService:
                         await self.store.record_fetch(company["id"], ok=True, error=None)
                         summary["fetched"] += 1
                         summary["new_jobs"] += await self.store.sync_jobs(company["id"], result)
-                        summary["errors"].extend(
+                        summary["warnings"].extend(
                             f"{company['name']}: {warning}" for warning in result.warnings
                         )
                     except Exception as exc:
@@ -71,7 +71,8 @@ class JobMonitorService:
                 summary["errors"].append(f"Resume unavailable: {exc}")
             else:
                 try:
-                    score_result = await matcher.score_pending(self.store, jobs_cfg, resume_text)
+                    resolved_model = cfg.models.resolve(jobs_cfg.scorer_model) if jobs_cfg.scorer_backend == "claude" else jobs_cfg.scorer_model
+                    score_result = await matcher.score_pending(self.store, jobs_cfg, resume_text, resolved_model)
                     summary["scored"] = score_result["scored"]
                     summary["failed"] = score_result["failed"]
                 except Exception as exc:
