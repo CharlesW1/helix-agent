@@ -1,0 +1,292 @@
+"""aiosqlite store for the job monitor. WAL, busy_timeout, short transactions.
+Never hold a transaction across a network fetch or LLM call (callers' duty)."""
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import aiosqlite
+
+MIGRATIONS = [
+    # v1
+    """
+    CREATE TABLE companies (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      adapter TEXT NOT NULL,
+      adapter_config TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_fetch_at TEXT, last_fetch_ok INTEGER, last_fetch_error TEXT,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE jobs (
+      id INTEGER PRIMARY KEY,
+      company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      external_id TEXT NOT NULL,
+      title TEXT NOT NULL, url TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      location TEXT, department TEXT, posted_at TEXT,
+      first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+      misses INTEGER NOT NULL DEFAULT 0, closed_at TEXT,
+      user_state TEXT NOT NULL DEFAULT 'new',
+      notified_at TEXT, raw_json TEXT NOT NULL DEFAULT '{}',
+      UNIQUE(company_id, external_id)
+    );
+    CREATE TABLE scores (
+      job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+      score INTEGER, rationale TEXT, missing_skills TEXT,
+      model TEXT, prompt_version TEXT, resume_hash TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, scored_at TEXT
+    );
+    """,
+]
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class JobStore:
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self._db: aiosqlite.Connection | None = None
+
+    async def open(self):
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = await aiosqlite.connect(self.db_path)
+        self._db.row_factory = aiosqlite.Row
+        await self._db.execute("PRAGMA journal_mode=WAL")
+        await self._db.execute("PRAGMA busy_timeout=5000")
+        await self._db.execute("PRAGMA foreign_keys=ON")
+        cur = await self._db.execute("PRAGMA user_version")
+        version = (await cur.fetchone())[0]
+        for i, migration in enumerate(MIGRATIONS[version:], start=version + 1):
+            await self._db.executescript(migration)
+            await self._db.execute(f"PRAGMA user_version={i}")
+        await self._db.commit()
+
+    async def close(self):
+        if self._db:
+            await self._db.close()
+            self._db = None
+
+    # ── Company CRUD ─────────────────────────────────────────────────
+
+    async def upsert_company(
+        self, name: str, adapter: str, adapter_config: dict, enabled: bool = True
+    ) -> int:
+        config_json = json.dumps(adapter_config)
+        cur = await self._db.execute(
+            "INSERT INTO companies (name, adapter, adapter_config, enabled) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+            (name, adapter, config_json, int(enabled)),
+        )
+        await self._db.commit()
+        return cur.lastrowid
+
+    async def list_companies(self) -> list[dict]:
+        cur = await self._db.execute("SELECT * FROM companies ORDER BY id")
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def update_company(self, company_id: int, **fields) -> None:
+        if not fields:
+            return
+        # Serialize adapter_config if provided as a dict
+        if "adapter_config" in fields and isinstance(fields["adapter_config"], dict):
+            fields["adapter_config"] = json.dumps(fields["adapter_config"])
+        if "enabled" in fields and isinstance(fields["enabled"], bool):
+            fields["enabled"] = int(fields["enabled"])
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        values = list(fields.values()) + [company_id]
+        await self._db.execute(
+            f"UPDATE companies SET {set_clause} WHERE id=?", values
+        )
+        await self._db.commit()
+
+    async def delete_company(self, company_id: int) -> None:
+        await self._db.execute("DELETE FROM companies WHERE id=?", (company_id,))
+        await self._db.commit()
+
+    # ── Fetch tracking ───────────────────────────────────────────────
+
+    async def record_fetch(
+        self, company_id: int, ok: bool, error: str | None = None
+    ) -> None:
+        now = _now()
+        if ok:
+            await self._db.execute(
+                "UPDATE companies SET last_fetch_at=?, last_fetch_ok=1, "
+                "last_fetch_error=NULL, consecutive_failures=0 WHERE id=?",
+                (now, company_id),
+            )
+        else:
+            await self._db.execute(
+                "UPDATE companies SET last_fetch_at=?, last_fetch_ok=0, "
+                "last_fetch_error=?, consecutive_failures=consecutive_failures+1 "
+                "WHERE id=?",
+                (now, error, company_id),
+            )
+        await self._db.commit()
+
+    # ── Job sync ─────────────────────────────────────────────────────
+
+    async def sync_jobs(self, company_id: int, result) -> int:
+        now, new_count = _now(), 0
+        seen_ids = [j.external_id for j in result.jobs]
+        for j in result.jobs:
+            cur = await self._db.execute(
+                "SELECT id FROM jobs WHERE company_id=? AND external_id=?",
+                (company_id, j.external_id))
+            row = await cur.fetchone()
+            if row:
+                await self._db.execute(
+                    "UPDATE jobs SET last_seen_at=?, misses=0, closed_at=NULL,"
+                    " title=?, url=?, location=?, department=? WHERE id=?",
+                    (now, j.title, j.url, j.location, j.department, row["id"]))
+            else:
+                await self._db.execute(
+                    "INSERT INTO jobs (company_id, external_id, title, url, description,"
+                    " location, department, posted_at, first_seen_at, last_seen_at, raw_json)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (company_id, j.external_id, j.title, j.url, j.description,
+                     j.location, j.department, j.posted_at, now, now, j.raw_json))
+                new_count += 1
+        if result.complete:
+            marks = ",".join("?" * len(seen_ids)) or "''"
+            await self._db.execute(
+                f"UPDATE jobs SET misses=misses+1 WHERE company_id=? AND closed_at IS NULL"
+                f" AND external_id NOT IN ({marks})", (company_id, *seen_ids))
+            await self._db.execute(
+                "UPDATE jobs SET closed_at=? WHERE company_id=? AND closed_at IS NULL AND misses>=2",
+                (now, company_id))
+        await self._db.commit()
+        return new_count
+
+    # ── Scoring ──────────────────────────────────────────────────────
+
+    async def unscored_jobs(self, limit: int) -> list[dict]:
+        cur = await self._db.execute(
+            "SELECT j.* FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
+            "WHERE j.closed_at IS NULL "
+            "AND (s.job_id IS NULL OR (s.score IS NULL AND s.attempts < 3)) "
+            "ORDER BY j.first_seen_at DESC LIMIT ?",
+            (limit,),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def save_score(
+        self,
+        job_id: int,
+        score: int,
+        rationale: str,
+        missing_skills: str,
+        model: str,
+        prompt_version: str,
+        resume_hash: str,
+    ) -> None:
+        now = _now()
+        await self._db.execute(
+            "INSERT INTO scores (job_id, score, rationale, missing_skills, "
+            "model, prompt_version, resume_hash, attempts, scored_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) "
+            "ON CONFLICT(job_id) DO UPDATE SET "
+            "score=excluded.score, rationale=excluded.rationale, "
+            "missing_skills=excluded.missing_skills, model=excluded.model, "
+            "prompt_version=excluded.prompt_version, resume_hash=excluded.resume_hash, "
+            "attempts=attempts+1, scored_at=excluded.scored_at, last_error=NULL",
+            (job_id, score, rationale, missing_skills, model, prompt_version,
+             resume_hash, now),
+        )
+        await self._db.commit()
+
+    async def record_score_failure(self, job_id: int, error: str) -> None:
+        await self._db.execute(
+            "INSERT INTO scores (job_id, attempts, last_error) "
+            "VALUES (?, 1, ?) "
+            "ON CONFLICT(job_id) DO UPDATE SET "
+            "attempts=attempts+1, last_error=excluded.last_error",
+            (job_id, error),
+        )
+        await self._db.commit()
+
+    # ── Digest / notification ────────────────────────────────────────
+
+    async def digest_candidates(
+        self, threshold: int, limit: int
+    ) -> tuple[list[dict], int]:
+        # Count total qualifying candidates
+        cur = await self._db.execute(
+            "SELECT COUNT(*) FROM jobs j JOIN scores s ON j.id = s.job_id "
+            "WHERE j.notified_at IS NULL AND s.score >= ? AND j.user_state = 'new' "
+            "AND j.closed_at IS NULL",
+            (threshold,),
+        )
+        total = (await cur.fetchone())[0]
+        overflow = max(0, total - limit)
+
+        cur = await self._db.execute(
+            "SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
+            "JOIN scores s ON j.id = s.job_id "
+            "WHERE j.notified_at IS NULL AND s.score >= ? AND j.user_state = 'new' "
+            "AND j.closed_at IS NULL "
+            "ORDER BY j.first_seen_at DESC LIMIT ?",
+            (threshold, limit),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows], overflow
+
+    async def mark_notified(self, job_ids: list[int]) -> None:
+        if not job_ids:
+            return
+        now = _now()
+        marks = ",".join("?" * len(job_ids))
+        await self._db.execute(
+            f"UPDATE jobs SET notified_at=? WHERE id IN ({marks})",
+            (now, *job_ids),
+        )
+        await self._db.commit()
+
+    # ── Query / user state ───────────────────────────────────────────
+
+    async def list_jobs(
+        self,
+        company_id: int | None = None,
+        user_state: str | None = None,
+        include_closed: bool = False,
+    ) -> list[dict]:
+        clauses, params = [], []
+        if not include_closed:
+            clauses.append("j.closed_at IS NULL")
+        if company_id is not None:
+            clauses.append("j.company_id = ?")
+            params.append(company_id)
+        if user_state is not None:
+            clauses.append("j.user_state = ?")
+            params.append(user_state)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cur = await self._db.execute(
+            f"SELECT j.*, s.score, s.rationale, s.missing_skills "
+            f"FROM jobs j LEFT JOIN scores s ON j.id = s.job_id{where} "
+            f"ORDER BY j.first_seen_at DESC",
+            params,
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_job(self, job_id: int) -> dict | None:
+        cur = await self._db.execute(
+            "SELECT j.*, s.score, s.rationale, s.missing_skills "
+            "FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
+            "WHERE j.id = ?",
+            (job_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def set_user_state(self, job_id: int, state: str) -> None:
+        await self._db.execute(
+            "UPDATE jobs SET user_state=? WHERE id=?", (state, job_id)
+        )
+        await self._db.commit()
