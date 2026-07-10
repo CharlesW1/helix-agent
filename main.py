@@ -148,12 +148,13 @@ async def main():
     logger.info("Task queue started")
 
     # ── Web Admin UI ────────────────────────────────────────────────────────
-    from web.app import app as fastapi_app, init_web, _execute_cron
+    from web.app import app as fastapi_app, init_web, init_jobs_web, _execute_cron
     import uvicorn
 
     # Scheduler created before init_web so the web API has a reference
     scheduler = AsyncIOScheduler(timezone=cfg.timezone)
     init_web(session_manager, agent_loop, scheduler, queue_manager=queue_manager)
+    init_jobs_web(job_store, job_service)
 
     web_config = uvicorn.Config(
         fastapi_app,
