@@ -229,13 +229,19 @@ async def test_ashby_adapter_normalizes():
 
 @pytest.mark.asyncio
 async def test_adapter_registry_and_config_validation():
-    assert set(ADAPTERS) >= {"greenhouse", "lever", "ashby"}
+    assert set(ADAPTERS) >= {"greenhouse", "lever", "ashby", "google"}
     with pytest.raises(ValueError):
         get_adapter("greenhouse").config_schema({})   # slug required
     with pytest.raises(ValueError):
         get_adapter("lever").config_schema({})
     with pytest.raises(ValueError):
         get_adapter("ashby").config_schema({})
+    with pytest.raises(ValueError):
+        get_adapter("google").config_schema({})
+    with pytest.raises(ValueError):
+        get_adapter("google").config_schema({"queries": []})
+    with pytest.raises(ValueError):
+        get_adapter("google").config_schema({"queries": ["1", "2", "3", "4", "5", "6"]})
     # Non-string slug must raise ValueError, not AttributeError
     with pytest.raises(ValueError):
         get_adapter("greenhouse").config_schema({"slug": 123})
