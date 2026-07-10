@@ -399,3 +399,104 @@ async def test_claude_backend_command_has_no_tools():
         assert "--disallowedTools" in cmd
         dis = cmd[cmd.index("--disallowedTools") + 1]
         assert "Bash" in dis and "WebFetch" in dis
+
+# ---------------------------------------------------------------------------
+# Task 6 — Digest and notifications
+# ---------------------------------------------------------------------------
+from core.jobs.digest import build_messages, send_digest
+from unittest.mock import AsyncMock
+
+def test_build_messages_chunking():
+    cand = {
+        "title": "Software Engineer",
+        "company_name": "Acme Corp",
+        "location": "Remote",
+        "score": 95,
+        "rationale": "Great fit because of X, Y, Z. "*5,
+        "url": "https://example.com/job"
+    }
+    candidates = [cand.copy() for _ in range(15)]
+    for i, c in enumerate(candidates):
+        c["id"] = i
+        c["url"] = f"https://example.com/job/{i}"
+
+    msgs = build_messages(candidates, overflow=5)
+
+    assert len(msgs) >= 2
+    for m in msgs:
+        assert len(m) <= 1900
+
+    assert "15 new job match(es)" in msgs[0]
+    assert "15 new job match(es)" not in msgs[1]
+
+    assert "5 more in the dashboard" in msgs[-1]
+    assert "5 more in the dashboard" not in msgs[0]
+
+    all_text = "".join(msgs)
+    for i in range(15):
+        assert f"https://example.com/job/{i}" in all_text
+
+@pytest.mark.asyncio
+async def test_send_digest_confirmed_behavior():
+    class MockStore:
+        async def digest_candidates(self, threshold, limit=10):
+            cands = [
+                {"id": 1, "company_id": 10, "title": "A", "score": 90, "url": "url1"},
+                {"id": 2, "company_id": 10, "title": "B", "score": 85, "url": "url2"},
+                {"id": 3, "company_id": 10, "title": "C", "score": 80, "url": "url3"},
+            ]
+            return cands, 2
+        async def list_companies(self):
+            return [{"id": 10, "name": "Company X"}]
+
+        def __init__(self):
+            self.notified = []
+        async def mark_notified(self, ids):
+            self.notified.extend(ids)
+
+    class MockNotifier:
+        async def notify(self, msg):
+            return True
+
+    store = MockStore()
+    notifier = MockNotifier()
+
+    res = await send_digest(store, notifier, threshold=70)
+    assert res["sent"] == 1
+    assert res["overflow"] == 2
+    assert store.notified == [1, 2, 3]
+
+@pytest.mark.asyncio
+async def test_send_digest_partial_failure():
+    cands = []
+    for i in range(1, 4):
+        cands.append({
+            "id": i,
+            "company_id": 10,
+            "title": "A" * 1500,
+            "url": f"url{i}"
+        })
+
+    class MockStore:
+        async def digest_candidates(self, threshold, limit=10):
+            return cands, 0
+        async def list_companies(self):
+            return [{"id": 10, "name": "Company X"}]
+
+        def __init__(self):
+            self.notified = []
+        async def mark_notified(self, ids):
+            self.notified.extend(ids)
+
+    class MockNotifier:
+        async def notify(self, msg):
+            if "url2" in msg:
+                return False
+            return True
+
+    store = MockStore()
+    notifier = MockNotifier()
+
+    res = await send_digest(store, notifier, threshold=70)
+    assert res["sent"] == 2
+    assert set(store.notified) == {1, 3}

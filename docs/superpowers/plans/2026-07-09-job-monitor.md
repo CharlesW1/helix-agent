@@ -883,7 +883,7 @@ async def score_pending(store, cfg, resume_text: str) -> dict:
   - `digest.build_messages(candidates: list[dict], overflow: int) -> list[str]` — pure; formats `**{title}** @ {company_name} ({location}) — score {score}\n{rationale}\n{url}` per job, header `📋 {n} new job match(es)`, footer `…and {overflow} more in the dashboard` when overflow>0; splits so every message ≤ 1900 chars (buffer under Discord's 2000 limit).
   - `await digest.send_digest(store, notifier, threshold: int) -> dict` — fetches candidates (limit 10), builds messages, sends each; `mark_notified` ONLY for jobs in messages where `notify` returned True; returns `{"sent": n, "overflow": m}`; empty candidates → no send, `{"sent": 0, "overflow": 0}`.
 
-- [ ] **Step 1: Write failing tests:**
+- [x] **Step 1: Write failing tests:**
 
 ```python
 from core.jobs import digest
@@ -913,9 +913,9 @@ async def test_send_digest_marks_notified_only_on_confirmed_send(store):
     assert not (await store.digest_candidates(70, 10))[0]  # stamped
 ```
 
-- [ ] **Step 2: Run to verify failure**, implement `digest.py` per the Interfaces block (pure `build_messages` + thin `send_digest`), and change `notify()` in `core/notification_service.py`: replace its `sent = False` bookkeeping's dead end by `return sent` (the variable already exists — see `core/notification_service.py:47`); update its docstring.
-- [ ] **Step 3: Run tests + full suite.** Expected: PASS (full suite guards the `notify` call sites).
-- [ ] **Step 4: Commit.** `git commit -am "feat(jobs): discord digest with confirmed-send stamping"`
+- [x] **Step 2: Run to verify failure**, implement `digest.py` per the Interfaces block (pure `build_messages` + thin `send_digest`), and change `notify()` in `core/notification_service.py`: replace its `sent = False` bookkeeping's dead end by `return sent` (the variable already exists — see `core/notification_service.py:47`); update its docstring.
+- [x] **Step 3: Run tests + full suite.** PASS: `python -m pytest tests/test_jobs.py -q` (24 passed) and `python -m pytest tests/ -q` (103 passed).
+- [x] **Step 4: Commit.** `git commit -am "feat(jobs): discord digest with confirmed-send stamping"`
 
 ---
 
