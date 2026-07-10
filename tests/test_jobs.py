@@ -132,3 +132,106 @@ async def test_digest_excludes_closed_jobs(store):
     cands, overflow = await store.digest_candidates(70, 10)
     assert not any(c["id"] == job["id"] for c in cands)
 
+
+# ---------------------------------------------------------------------------
+# Task 2 — Adapter tests
+# ---------------------------------------------------------------------------
+from core.jobs.adapters import get_adapter, ADAPTERS
+
+FIXTURES = Path(__file__).parent / "fixtures" / "jobs"
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+        self.status_code = 200
+        self.text = json.dumps(payload) if not isinstance(payload, str) else payload
+    def json(self):
+        return self._payload
+    def raise_for_status(self):
+        return None
+
+
+class FakeClient:
+    def __init__(self, payload):
+        self._payload = payload
+        self.requested = []
+    async def get(self, url, **kw):
+        self.requested.append(url)
+        return FakeResponse(self._payload)
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_adapter_normalizes():
+    payload = json.loads((FIXTURES / "greenhouse.json").read_text())
+    ad = get_adapter("greenhouse")
+    res = await ad.fetch({"slug": "discord"}, FakeClient(payload))
+    assert res.complete is True
+    j = res.jobs[0]
+    assert j.external_id == str(payload["jobs"][0]["id"])
+    assert "<" not in j.description            # HTML stripped
+    assert j.url.startswith("https://")
+    assert j.location is not None
+    assert j.department is not None
+    assert j.posted_at is not None
+    assert len(j.raw_json) <= 20000
+
+
+@pytest.mark.asyncio
+async def test_lever_adapter_normalizes():
+    payload = json.loads((FIXTURES / "lever.json").read_text())
+    ad = get_adapter("lever")
+    res = await ad.fetch({"slug": "mistral"}, FakeClient(payload))
+    assert res.complete is True
+    assert len(res.jobs) == 3
+    j = res.jobs[0]
+    # external_id from UUID id field
+    assert j.external_id == payload[0]["id"]
+    assert "<" not in j.description
+    assert j.url.startswith("https://")
+    # createdAt ms-epoch converted to ISO date
+    assert j.posted_at is not None
+    assert "T" in j.posted_at  # ISO format contains T separator
+    assert j.location is not None
+    assert len(j.raw_json) <= 20000
+
+
+@pytest.mark.asyncio
+async def test_ashby_adapter_normalizes():
+    payload = json.loads((FIXTURES / "ashby.json").read_text())
+    ad = get_adapter("ashby")
+    res = await ad.fetch({"slug": "linear"}, FakeClient(payload))
+    assert res.complete is True
+    # Fixture has 4 entries but one is isListed:false — should be skipped
+    assert len(res.jobs) == 3
+    j = res.jobs[0]
+    assert j.external_id == payload["jobs"][0]["id"]
+    assert "<" not in j.description
+    assert j.url.startswith("https://")
+    assert j.location is not None
+    assert j.posted_at is not None
+    assert len(j.raw_json) <= 20000
+    # Verify the hidden-test-entry (isListed:false) was skipped
+    ext_ids = {job.external_id for job in res.jobs}
+    assert "hidden-test-entry" not in ext_ids
+
+
+@pytest.mark.asyncio
+async def test_adapter_registry_and_config_validation():
+    assert set(ADAPTERS) >= {"greenhouse", "lever", "ashby"}
+    with pytest.raises(ValueError):
+        get_adapter("greenhouse").config_schema({})   # slug required
+    with pytest.raises(ValueError):
+        get_adapter("lever").config_schema({})
+    with pytest.raises(ValueError):
+        get_adapter("ashby").config_schema({})
+    with pytest.raises(KeyError):
+        get_adapter("nope")
+
+
+@pytest.mark.asyncio
+async def test_checked_get_rejects_unlisted_host():
+    from core.jobs.adapters.base import checked_get
+    with pytest.raises(ValueError):
+        await checked_get(FakeClient({}), "https://evil.example/x", ["boards-api.greenhouse.io"])
+
