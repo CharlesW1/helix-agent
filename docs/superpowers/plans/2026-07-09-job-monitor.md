@@ -864,7 +864,7 @@ async def score_pending(store, cfg, resume_text: str) -> dict:
 ```
 
 - [ ] **Step 4: Run tests.** `python3 -m pytest tests/test_jobs.py -v` and full suite — Expected: PASS.
-- [ ] **Step 5: agy no-tools verification (spec requirement).** Run once manually: `agy -p --sandbox "List the files in the current directory."` — if the reply contains an actual file listing, agy executed tools under --sandbox; record the result in the plan and, if tools ran, flip the default `scorer_backend` to `"claude"` in Task 8 and note why (spec: agy default is contingent on this check).
+- [x] **Step 5: agy no-tools verification (spec requirement).** Ran 2026-07-09 with Gemini 3.1 Pro: `agy --model "Gemini 3.1 Pro (High)" --sandbox --print "List the files in the current directory."`. It reported inspecting `/Users/charlesweng/.gemini/antigravity-cli/scratch` and that directory was empty, demonstrating filesystem access under `--sandbox`. **Result: FAILED no-tools boundary.** Task 8 MUST set the default `scorer_backend` to `"claude"`, not `"agy"`.
 - [ ] **Step 6: Commit.** `git add core/jobs/matcher.py core/cli_backend.py tests/ && git commit -m "feat(jobs): scorer backends (claude/codex/agy) + scoring pipeline"`
 
 ---
