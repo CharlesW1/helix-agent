@@ -1062,6 +1062,13 @@
     </div>
 
     <!-- ================================ LOGS ================================ -->
+    <div x-show="currentPage === 'jobs'" class="flex-1 overflow-y-auto p-7">
+      <div class="flex items-center justify-between mb-6"><div><h2 class="section-title">Job Monitor</h2><p class="text-slate-600 text-sm">Company opportunities scored against your resume</p></div><button @click="runJobsNow()" class="btn-primary px-4 py-2 text-sm">Run now</button></div>
+      <p x-show="jobsError" class="text-red-400 text-sm mb-3" x-text="jobsError"></p>
+      <div class="card p-4 mb-5 flex gap-3 items-center"><label class="text-sm">Minimum score <input class="input-base ml-2 p-2 w-20" type="number" x-model="jobsMinScore" @change="loadJobs()"></label><span class="text-xs text-slate-500" x-text="jobsStatus.running ? 'Run in progress' : (jobsStatus.next_run ? 'Next: ' + new Date(jobsStatus.next_run).toLocaleString() : 'Not scheduled')"></span></div>
+      <div class="space-y-3"><template x-for="job in jobs" :key="job.id"><div class="card p-5"><div class="flex justify-between gap-4"><div><div class="font-semibold text-slate-200" x-text="job.title"></div><div class="text-sm text-slate-500" x-text="job.location || 'Location unavailable'"></div><p class="text-sm text-slate-400 mt-2" x-text="job.rationale"></p><a class="text-sm text-violet-400" :href="job.url" target="_blank" rel="noopener" x-text="job.url"></a></div><div><span class="chip" x-text="(job.score ?? '—') + ' score'"></span><select class="input-base mt-3 p-1 text-xs" :value="job.user_state" @change="setJobState(job.id, $event.target.value)"><option>new</option><option>interested</option><option>applied</option><option>dismissed</option></select></div></div></div></template></div>
+      <p x-show="!jobs.length && !jobsLoading" class="text-slate-500">No matching jobs yet.</p>
+    </div>
     <div x-show="currentPage === 'logs'" class="flex-1 flex flex-col overflow-hidden p-7">
       <div class="flex items-center justify-between mb-5">
         <div>
@@ -1225,6 +1232,7 @@ function helixApp() {
       { id: 'memory',   label: 'Memory',   icon: '⬡' },
       { id: 'config',   label: 'Config',   icon: '◉' },
       { id: 'crons',    label: 'Crons',    icon: '◷' },
+      { id: 'jobs',     label: 'Jobs',     icon: '💼' },
       { id: 'logs',     label: 'Logs',     icon: '≡' },
       { id: 'files',    label: 'Files',    icon: '⊞' },
     ],
@@ -1257,6 +1265,7 @@ function helixApp() {
     newCron: { name: '', schedule: '', prompt: '', model: '', enabled: true },
     cronAdded: false,
     cronAddError: '',
+    jobs: [], jobsStatus: {}, jobsMinScore: 0, jobsLoading: false, jobsError: '',
     // Files
     fileTree: null,
     fileTreeFlat: [],
@@ -1328,6 +1337,7 @@ function helixApp() {
 
     onPageChange(pageId) {
       if (pageId === 'crons') this.loadCrons();
+      if (pageId === 'jobs') { this.loadJobs(); this.loadJobsStatus(); }
       if (pageId === 'files') this.loadFileTree();
     },
 
@@ -1504,6 +1514,11 @@ function helixApp() {
         if (r.ok) this.crons = await r.json();
       } catch {}
     },
+
+    async loadJobs() { this.jobsLoading = true; this.jobsError = ''; try { const r = await this.api('/api/jobs?min_score=' + (this.jobsMinScore || 0)); if (!r.ok) throw new Error((await r.json()).detail || 'Failed to load jobs'); this.jobs = await r.json(); } catch (e) { this.jobsError = e.message; } finally { this.jobsLoading = false; } },
+    async loadJobsStatus() { try { const r = await this.api('/api/jobs/status'); if (r.ok) this.jobsStatus = await r.json(); } catch (e) { this.jobsError = e.message; } },
+    async runJobsNow() { const r = await this.api('/api/jobs/run', {method:'POST'}); if (!r.ok) { this.jobsError = (await r.json()).detail || 'Could not start run'; return; } setTimeout(() => { this.loadJobs(); this.loadJobsStatus(); }, 3000); },
+    async setJobState(id, state) { const r = await this.api(`/api/jobs/${id}/state`, {method:'PATCH', body:JSON.stringify({state})}); if (!r.ok) this.jobsError = (await r.json()).detail || 'Could not update state'; else await this.loadJobs(); },
 
     async addCron() {
       this.cronAddError = '';
