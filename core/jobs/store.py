@@ -6,12 +6,16 @@ from pathlib import Path
 
 import aiosqlite
 
+_COMPANY_UPDATABLE_COLUMNS: frozenset[str] = frozenset(
+    {"name", "adapter", "adapter_config", "enabled"}
+)
+
 MIGRATIONS = [
     # v1
     """
     CREATE TABLE companies (
       id INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
+      name TEXT NOT NULL UNIQUE,
       adapter TEXT NOT NULL,
       adapter_config TEXT NOT NULL DEFAULT '{}',
       enabled INTEGER NOT NULL DEFAULT 1,
@@ -75,14 +79,19 @@ class JobStore:
         self, name: str, adapter: str, adapter_config: dict, enabled: bool = True
     ) -> int:
         config_json = json.dumps(adapter_config)
-        cur = await self._db.execute(
+        await self._db.execute(
             "INSERT INTO companies (name, adapter, adapter_config, enabled) "
             "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET name=excluded.name",
+            "ON CONFLICT(name) DO UPDATE SET adapter=excluded.adapter, "
+            "adapter_config=excluded.adapter_config, enabled=excluded.enabled",
             (name, adapter, config_json, int(enabled)),
         )
         await self._db.commit()
-        return cur.lastrowid
+        cur = await self._db.execute(
+            "SELECT id FROM companies WHERE name=?", (name,)
+        )
+        row = await cur.fetchone()
+        return row[0]
 
     async def list_companies(self) -> list[dict]:
         cur = await self._db.execute("SELECT * FROM companies ORDER BY id")
@@ -92,6 +101,9 @@ class JobStore:
     async def update_company(self, company_id: int, **fields) -> None:
         if not fields:
             return
+        bad = set(fields) - _COMPANY_UPDATABLE_COLUMNS
+        if bad:
+            raise ValueError(f"Non-updatable column(s): {bad}")
         # Serialize adapter_config if provided as a dict
         if "adapter_config" in fields and isinstance(fields["adapter_config"], dict):
             fields["adapter_config"] = json.dumps(fields["adapter_config"])

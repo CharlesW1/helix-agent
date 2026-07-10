@@ -165,7 +165,8 @@ on one asyncio loop, so no blocking HTTP or subprocess calls.
    column records `backend:model` so scores from different backends are
    distinguishable.
 3. **Digest** — selection is `notified_at IS NULL AND score ≥ threshold AND
-   user_state = 'new'`. Below-threshold jobs are left **unstamped** — so
+   user_state = 'new' AND closed_at IS NULL` (never notify about a posting
+   that has already closed — amendment during Task 1 review, 2026-07-09). Below-threshold jobs are left **unstamped** — so
    lowering the threshold later naturally includes them in the next digest
    (no requeue mechanism needed). A digest carries at most 10 jobs (newest
    first) with an "and N more in the dashboard" overflow line, formatted as

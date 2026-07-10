@@ -105,3 +105,30 @@ async def test_score_failure_attempts_cap(store):
         assert any(j["id"] == job["id"] for j in await store.unscored_jobs(10))
         await store.record_score_failure(job["id"], "parse error")
     assert not any(j["id"] == job["id"] for j in await store.unscored_jobs(10))
+
+
+@pytest.mark.asyncio
+async def test_upsert_company_is_idempotent(store):
+    """Finding 1 regression: duplicate upserts must not create duplicate rows."""
+    id1 = await store.upsert_company("Acme", "greenhouse", {"slug": "acme"})
+    id2 = await store.upsert_company("Acme", "greenhouse", {"slug": "acme-v2"})
+    assert id1 == id2
+    companies = await store.list_companies()
+    assert len(companies) == 1
+    assert json.loads(companies[0]["adapter_config"])["slug"] == "acme-v2"
+
+
+@pytest.mark.asyncio
+async def test_digest_excludes_closed_jobs(store):
+    """Finding 2 coverage: closed jobs must not appear in digest_candidates."""
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    job = (await store.list_jobs())[0]
+    await store.save_score(job["id"], 90, "fit", "", "agy:opus", "v1", "h")
+    # Two complete fetches that do NOT include r1 → closes the job
+    empty = FetchResult(jobs=[], complete=True, warnings=[])
+    await store.sync_jobs(cid, empty)  # miss 1
+    await store.sync_jobs(cid, empty)  # miss 2 → closed
+    cands, overflow = await store.digest_candidates(70, 10)
+    assert not any(c["id"] == job["id"] for c in cands)
+
