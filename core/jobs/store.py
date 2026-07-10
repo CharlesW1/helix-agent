@@ -280,14 +280,15 @@ class JobStore:
         if user_state is not None:
             clauses.append("j.user_state = ?")
             params.append(user_state)
-        if min_score is not None:
+        if min_score:  # 0/None = no filter; NULL scores must not be dropped by default
             clauses.append("s.score >= ?")
             params.append(min_score)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         
         params.extend([limit, offset])
         cur = await self._db.execute(
-            f"SELECT j.*, s.score, s.rationale, s.missing_skills, s.model "
+            f"SELECT j.*, s.score, s.rationale, s.missing_skills, s.model, "
+            f"s.attempts, s.last_error "
             f"FROM jobs j LEFT JOIN scores s ON j.id = s.job_id{where} "
             f"ORDER BY j.first_seen_at DESC, j.id DESC "
             f"LIMIT ? OFFSET ?",
