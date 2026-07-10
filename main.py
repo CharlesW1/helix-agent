@@ -130,6 +130,13 @@ async def main():
     from core.notification_service import NotificationService
     notification_svc = NotificationService()
 
+    # ── Job monitor ─────────────────────────────────────────────────────────
+    from core.jobs.service import JobMonitorService
+    from core.jobs.store import JobStore
+    job_store = JobStore(Path.home() / ".helix" / "jobs.db")
+    await job_store.open()
+    job_service = JobMonitorService(job_store, load_config, notification_svc)
+
     # ── Task queue ──────────────────────────────────────────────────────────
     from core.queue_manager import QueueManager
     from channels.slash_commands import set_queue_manager
@@ -226,6 +233,18 @@ async def main():
             except Exception as e:
                 logger.warning(f"Failed to schedule cron '{cron.name}': {e}")
 
+    if cfg.jobs.enabled:
+        try:
+            scheduler.add_job(
+                job_service.run,
+                CronTrigger.from_crontab(cfg.jobs.schedule, timezone=cfg.timezone),
+                id="job_monitor", max_instances=1, coalesce=True,
+                misfire_grace_time=3600, replace_existing=True,
+            )
+            logger.info(f"Scheduled job monitor: {cfg.jobs.schedule} ({cfg.timezone})")
+        except Exception as e:
+            logger.warning(f"Failed to schedule job monitor: {e}")
+
     scheduler.start()
     logger.info(f"Scheduler started ({len(cfg.crons)} user cron(s) + heartbeat)")
 
@@ -253,6 +272,10 @@ async def main():
         await queue_manager.stop()
     except Exception as e:
         logger.warning(f"Error stopping queue manager: {e}")
+    try:
+        await job_store.close()
+    except Exception as e:
+        logger.warning(f"Error closing job store: {e}")
     for adapter in adapters:
         try:
             await adapter.stop()

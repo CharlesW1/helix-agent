@@ -548,3 +548,14 @@ async def test_run_rejects_concurrent(store):
     async with service._lock:
         with pytest.raises(RuntimeError, match="run already in progress"):
             await service.run()
+
+
+def test_jobs_config_defaults():
+    from core.config import HelixConfig
+
+    cfg = HelixConfig()
+    assert cfg.jobs.enabled is False
+    assert cfg.jobs.schedule == "0 1 * * *"
+    assert cfg.jobs.score_threshold == 70
+    assert cfg.jobs.scorer_backend == "claude"
+    assert cfg.jobs.max_scored_per_run == 30
