@@ -301,3 +301,23 @@ async def test_ashby_adapter_skips_malformed_entries():
     assert len(res.warnings) >= 1
     assert "skipped malformed entry" in res.warnings[0]
 
+
+@pytest.mark.asyncio
+async def test_google_adapter_parses_first_page():
+    html_text = (FIXTURES / "google.html").read_text()
+    ad = get_adapter("google")
+    res = await ad.fetch({"queries": ["software engineer"]}, FakeClient(html_text))
+    assert res.complete is False               # first-page-only source
+    assert len(res.jobs) >= 3
+    assert all(j.external_id.isdigit() for j in res.jobs)
+    assert len({j.external_id for j in res.jobs}) == len(res.jobs)  # deduped
+    assert all(j.url.startswith("https://www.google.com/about/careers/") for j in res.jobs)
+
+
+@pytest.mark.asyncio
+async def test_google_adapter_never_paginates():
+    ad = get_adapter("google")
+    client = FakeClient((FIXTURES / "google.html").read_text())
+    await ad.fetch({"queries": ["a", "b"]}, client)
+    assert len(client.requested) == 2
+    assert not any("page=" in u for u in client.requested)
