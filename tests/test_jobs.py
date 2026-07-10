@@ -500,3 +500,51 @@ async def test_send_digest_partial_failure():
     res = await send_digest(store, notifier, threshold=70)
     assert res["sent"] == 2
     assert set(store.notified) == {1, 3}
+
+
+# ---------------------------------------------------------------------------
+# Task 7 — Service orchestration
+# ---------------------------------------------------------------------------
+from core.jobs.service import JobMonitorService
+
+
+def make_cfg_with_jobs(**overrides):
+    jobs = types.SimpleNamespace(
+        resume_path="/definitely/missing/resume.md", score_threshold=70,
+        scorer_backend="claude", scorer_model="test", max_scored_per_run=30,
+    )
+    for key, value in overrides.items():
+        setattr(jobs, key, value)
+    return types.SimpleNamespace(jobs=jobs, timezone="America/Los_Angeles")
+
+
+@pytest.mark.asyncio
+async def test_run_isolates_adapter_failures(store, monkeypatch, tmp_path):
+    await store.upsert_company("Bad", "greenhouse", {"slug": "bad"})
+    await store.upsert_company("Good", "greenhouse", {"slug": "good"})
+
+    async def fake_fetch(self, cfg, client):
+        if cfg["slug"] == "bad":
+            raise RuntimeError("boom")
+        return FetchResult([make_job(0, "g1")], True, [])
+
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+    monkeypatch.setattr("core.jobs.adapters.greenhouse.GreenhouseAdapter.fetch", fake_fetch)
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)), AsyncMock())
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "overflow": 0})):
+            summary = await service.run()
+
+    companies = {company["name"]: company for company in await store.list_companies()}
+    assert companies["Bad"]["consecutive_failures"] == 1
+    assert companies["Good"]["last_fetch_ok"] == 1
+    assert summary["new_jobs"] == 1 and summary["errors"]
+
+
+@pytest.mark.asyncio
+async def test_run_rejects_concurrent(store):
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
+    async with service._lock:
+        with pytest.raises(RuntimeError, match="run already in progress"):
+            await service.run()
