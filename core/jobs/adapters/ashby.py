@@ -13,7 +13,10 @@ class AshbyAdapter:
     allowed_hosts = ["api.ashbyhq.com"]
 
     def config_schema(self, cfg: dict) -> dict:
-        slug = (cfg or {}).get("slug", "").strip()
+        slug_raw = (cfg or {}).get("slug", "")
+        if not isinstance(slug_raw, str):
+            raise ValueError(f"ashby adapter 'slug' must be a string, got {type(slug_raw).__name__}")
+        slug = slug_raw.strip()
         if not slug:
             raise ValueError("ashby adapter requires config {'slug': <board slug>}")
         return {"slug": slug}
@@ -23,36 +26,40 @@ class AshbyAdapter:
         url = f"https://api.ashbyhq.com/posting-api/job-board/{cfg['slug']}"
         data = (await checked_get(client, url, self.allowed_hosts)).json()
         jobs = []
+        warnings: list[str] = []
         for item in data.get("jobs", []):
-            # Skip unlisted postings
-            if not item.get("isListed", True):
-                continue
+            try:
+                # Skip unlisted postings
+                if not item.get("isListed", True):
+                    continue
 
-            # Build location: primary + secondaryLocations aggregated
-            locations = []
-            primary_loc = item.get("location")
-            if primary_loc:
-                locations.append(primary_loc)
-            for sec in item.get("secondaryLocations", []):
-                loc_name = sec if isinstance(sec, str) else sec.get("location", "")
-                if loc_name and loc_name not in locations:
-                    locations.append(loc_name)
-            location = ", ".join(locations) if locations else None
+                # Build location: primary + secondaryLocations aggregated
+                locations = []
+                primary_loc = item.get("location")
+                if primary_loc:
+                    locations.append(primary_loc)
+                for sec in item.get("secondaryLocations", []):
+                    loc_name = sec if isinstance(sec, str) else sec.get("location", "")
+                    if loc_name and loc_name not in locations:
+                        locations.append(loc_name)
+                location = ", ".join(locations) if locations else None
 
-            # Prefer descriptionPlain; fall back to stripping descriptionHtml
-            desc = item.get("descriptionPlain") or strip_html(
-                item.get("descriptionHtml", "")
-            )
+                # Prefer descriptionPlain; fall back to stripping descriptionHtml
+                desc = item.get("descriptionPlain") or strip_html(
+                    item.get("descriptionHtml", "")
+                )
 
-            jobs.append(Job(
-                company_id=0,
-                external_id=str(item["id"]),
-                title=item.get("title", ""),
-                url=item.get("jobUrl", ""),
-                description=desc,
-                location=location,
-                department=item.get("department"),
-                posted_at=item.get("publishedAt"),
-                raw_json=json.dumps(item)[:20000],
-            ))
-        return FetchResult(jobs=jobs, complete=True, warnings=[])
+                jobs.append(Job(
+                    company_id=0,
+                    external_id=str(item["id"]),
+                    title=item.get("title", ""),
+                    url=item.get("jobUrl", ""),
+                    description=desc,
+                    location=location,
+                    department=item.get("department"),
+                    posted_at=item.get("publishedAt"),
+                    raw_json=json.dumps(item)[:20000],
+                ))
+            except (KeyError, TypeError, AttributeError) as exc:
+                warnings.append(f"skipped malformed entry: {exc!r}")
+        return FetchResult(jobs=jobs, complete=True, warnings=warnings)

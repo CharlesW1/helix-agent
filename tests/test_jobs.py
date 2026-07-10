@@ -199,8 +199,14 @@ async def test_lever_adapter_normalizes():
 @pytest.mark.asyncio
 async def test_ashby_adapter_normalizes():
     payload = json.loads((FIXTURES / "ashby.json").read_text())
+    # Inject secondaryLocations into the first listed job to exercise aggregation
+    import copy
+    payload_with_sec = copy.deepcopy(payload)
+    payload_with_sec["jobs"][0]["secondaryLocations"] = [
+        {"location": "Berlin"}, {"location": "Tokyo"}
+    ]
     ad = get_adapter("ashby")
-    res = await ad.fetch({"slug": "linear"}, FakeClient(payload))
+    res = await ad.fetch({"slug": "linear"}, FakeClient(payload_with_sec))
     assert res.complete is True
     # Fixture has 4 entries but one is isListed:false — should be skipped
     assert len(res.jobs) == 3
@@ -209,6 +215,11 @@ async def test_ashby_adapter_normalizes():
     assert "<" not in j.description
     assert j.url.startswith("https://")
     assert j.location is not None
+    # secondaryLocations should be aggregated with primary
+    assert "Berlin" in j.location
+    assert "Tokyo" in j.location
+    parts = [p.strip() for p in j.location.split(",")]
+    assert len(parts) == 3  # primary + 2 secondary
     assert j.posted_at is not None
     assert len(j.raw_json) <= 20000
     # Verify the hidden-test-entry (isListed:false) was skipped
@@ -225,6 +236,13 @@ async def test_adapter_registry_and_config_validation():
         get_adapter("lever").config_schema({})
     with pytest.raises(ValueError):
         get_adapter("ashby").config_schema({})
+    # Non-string slug must raise ValueError, not AttributeError
+    with pytest.raises(ValueError):
+        get_adapter("greenhouse").config_schema({"slug": 123})
+    with pytest.raises(ValueError):
+        get_adapter("lever").config_schema({"slug": 123})
+    with pytest.raises(ValueError):
+        get_adapter("ashby").config_schema({"slug": 123})
     with pytest.raises(KeyError):
         get_adapter("nope")
 
@@ -234,4 +252,52 @@ async def test_checked_get_rejects_unlisted_host():
     from core.jobs.adapters.base import checked_get
     with pytest.raises(ValueError):
         await checked_get(FakeClient({}), "https://evil.example/x", ["boards-api.greenhouse.io"])
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_adapter_skips_malformed_entries():
+    """A job entry missing 'id' should be skipped, not abort the entire fetch."""
+    import copy
+    payload = json.loads((FIXTURES / "greenhouse.json").read_text())
+    payload_bad = copy.deepcopy(payload)
+    valid_count = len(payload_bad["jobs"])
+    # Inject a malformed entry (missing 'id' key)
+    payload_bad["jobs"].insert(1, {"title": "Ghost", "content": "no id"})
+    ad = get_adapter("greenhouse")
+    res = await ad.fetch({"slug": "discord"}, FakeClient(payload_bad))
+    assert len(res.jobs) == valid_count  # all original valid jobs still returned
+    assert len(res.warnings) >= 1
+    assert "skipped malformed entry" in res.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_lever_adapter_skips_malformed_entries():
+    """A job entry missing 'id' should be skipped, not abort the entire fetch."""
+    import copy
+    payload = json.loads((FIXTURES / "lever.json").read_text())
+    payload_bad = copy.deepcopy(payload)
+    valid_count = len(payload_bad)
+    payload_bad.insert(0, {"text": "Ghost", "description": "no id"})
+    ad = get_adapter("lever")
+    res = await ad.fetch({"slug": "mistral"}, FakeClient(payload_bad))
+    assert len(res.jobs) == valid_count
+    assert len(res.warnings) >= 1
+    assert "skipped malformed entry" in res.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_ashby_adapter_skips_malformed_entries():
+    """A job entry missing 'id' should be skipped, not abort the entire fetch."""
+    import copy
+    payload = json.loads((FIXTURES / "ashby.json").read_text())
+    payload_bad = copy.deepcopy(payload)
+    # Count expected listed jobs from the original payload
+    listed = [j for j in payload["jobs"] if j.get("isListed", True)]
+    # Inject a malformed entry (missing 'id' key)
+    payload_bad["jobs"].insert(0, {"title": "Ghost", "isListed": True})
+    ad = get_adapter("ashby")
+    res = await ad.fetch({"slug": "linear"}, FakeClient(payload_bad))
+    assert len(res.jobs) == len(listed)  # all original valid listed jobs still returned
+    assert len(res.warnings) >= 1
+    assert "skipped malformed entry" in res.warnings[0]
 

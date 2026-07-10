@@ -13,7 +13,10 @@ class GreenhouseAdapter:
     allowed_hosts = ["boards-api.greenhouse.io"]
 
     def config_schema(self, cfg: dict) -> dict:
-        slug = (cfg or {}).get("slug", "").strip()
+        slug_raw = (cfg or {}).get("slug", "")
+        if not isinstance(slug_raw, str):
+            raise ValueError(f"greenhouse adapter 'slug' must be a string, got {type(slug_raw).__name__}")
+        slug = slug_raw.strip()
         if not slug:
             raise ValueError("greenhouse adapter requires config {'slug': <board slug>}")
         return {"slug": slug}
@@ -23,18 +26,22 @@ class GreenhouseAdapter:
         url = f"https://boards-api.greenhouse.io/v1/boards/{cfg['slug']}/jobs?content=true"
         data = (await checked_get(client, url, self.allowed_hosts)).json()
         jobs = []
+        warnings: list[str] = []
         for item in data.get("jobs", []):
-            jobs.append(Job(
-                company_id=0,  # service fills real id before sync
-                external_id=str(item["id"]),
-                title=item.get("title", ""),
-                url=item.get("absolute_url", ""),
-                description=strip_html(item.get("content", "")),
-                location=(item.get("location") or {}).get("name"),
-                department=", ".join(
-                    d.get("name", "") for d in item.get("departments", []) if d.get("name")
-                ) or None,
-                posted_at=item.get("updated_at"),
-                raw_json=json.dumps(item)[:20000],
-            ))
-        return FetchResult(jobs=jobs, complete=True, warnings=[])
+            try:
+                jobs.append(Job(
+                    company_id=0,  # service fills real id before sync
+                    external_id=str(item["id"]),
+                    title=item.get("title", ""),
+                    url=item.get("absolute_url", ""),
+                    description=strip_html(item.get("content", "")),
+                    location=(item.get("location") or {}).get("name"),
+                    department=", ".join(
+                        d.get("name", "") for d in item.get("departments", []) if d.get("name")
+                    ) or None,
+                    posted_at=item.get("updated_at"),
+                    raw_json=json.dumps(item)[:20000],
+                ))
+            except (KeyError, TypeError, AttributeError) as exc:
+                warnings.append(f"skipped malformed entry: {exc!r}")
+        return FetchResult(jobs=jobs, complete=True, warnings=warnings)
