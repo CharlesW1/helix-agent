@@ -327,3 +327,75 @@ async def test_google_adapter_never_paginates():
     await ad.fetch({"queries": ["a", "b"]}, client)
     assert len(client.requested) == 2
     assert not any("page=" in u for u in client.requested)
+
+# ---------------------------------------------------------------------------
+# Task 5 — Matcher tests
+# ---------------------------------------------------------------------------
+from unittest.mock import AsyncMock, patch
+from core.jobs import matcher
+import types
+
+def make_jobs_cfg(**overrides):
+    cfg = types.SimpleNamespace(
+        scorer_backend="agy",
+        scorer_model="Claude Opus 4.6 (Thinking)",
+        max_scored_per_run=30,
+    )
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+@pytest.mark.asyncio
+async def test_score_pending_parses_and_saves(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1"), make_job(cid, "r2")], True, []))
+    ids = [j["id"] for j in await store.list_jobs()]
+    reply = json.dumps([
+        {"job_id": ids[0], "score": 88, "rationale": "strong", "missing_skills": ""},
+        {"job_id": ids[1], "score": 30, "rationale": "weak", "missing_skills": "go"},
+    ])
+    backend = AsyncMock()
+    backend.name = "claude"
+    backend.score_batch.return_value = json.loads(reply)
+    backend.preflight.return_value = None
+    cfg = make_jobs_cfg(scorer_backend="claude", max_scored_per_run=30)
+    with patch.object(matcher, "get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume text")
+    assert out["scored"] == 2
+    job = await store.get_job(ids[0])
+    assert job["score"] == 88 and job["model"].startswith("claude:")
+
+
+@pytest.mark.asyncio
+async def test_score_pending_respects_cap(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, f"r{i}") for i in range(5)], True, []))
+    backend = AsyncMock()
+    backend.score_batch.side_effect = lambda model, resume, jobs: [
+        {"job_id": j["id"], "score": 50, "rationale": "x", "missing_skills": ""} for j in jobs]
+    backend.preflight.return_value = None
+    cfg = make_jobs_cfg(max_scored_per_run=3)
+    with patch.object(matcher, "get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume")
+    assert out["scored"] == 3           # cap enforced; rest carry over
+
+
+def test_parse_scores_rejects_garbage():
+    assert matcher.parse_scores("not json at all") is None
+    assert matcher.parse_scores('```json\n[{"job_id":1,"score":90,"rationale":"r","missing_skills":""}]\n```')[0]["score"] == 90
+
+
+@pytest.mark.asyncio
+async def test_claude_backend_command_has_no_tools():
+    from core.jobs.matcher import ClaudeBackend
+    with patch("core.cli_backend.asyncio.create_subprocess_exec") as spawn:
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate.return_value = (json.dumps({"result": "[]"}).encode(), b"")
+        spawn.return_value = proc
+        await ClaudeBackend().score_batch("claude-haiku-4-5", "resume", [])
+        cmd = list(spawn.call_args.args)
+        assert "--disallowedTools" in cmd
+        dis = cmd[cmd.index("--disallowedTools") + 1]
+        assert "Bash" in dis and "WebFetch" in dis

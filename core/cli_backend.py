@@ -127,6 +127,48 @@ async def _invoke(
     return data.get("result", ""), data.get("session_id", ""), usage
 
 
+async def call_claude_text_only(model_id: str, system: str, user_message: str, timeout: int = 180) -> str:
+    """Run claude -p with NO tools for untrusted text processing."""
+    cmd = [
+        CLAUDE_BIN, "-p",
+        "--output-format", "json",
+        "--model", model_id,
+        "--system-prompt", system,
+        "--allowedTools", "",
+        "--disallowedTools", "Bash,Edit,Read,Write,Grep,Glob,WebFetch,WebSearch,NotebookEdit",
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(HELIX_DIR),
+        env=_build_env(),
+    )
+
+    stdout, stderr = await asyncio.wait_for(
+        proc.communicate(input=user_message.encode("utf-8")),
+        timeout=timeout,
+    )
+
+    if proc.returncode != 0:
+        err = stderr.decode("utf-8", errors="replace")
+        out = stdout.decode("utf-8", errors="replace")
+        raise RuntimeError(f"claude CLI exit {proc.returncode}: {err[:500] or out[:500]}")
+
+    raw = stdout.decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise RuntimeError("claude CLI returned empty output")
+
+    data = json.loads(raw)
+
+    if data.get("is_error"):
+        raise RuntimeError(f"Claude error: {data.get('result', data)}")
+
+    return data.get("result", "")
+
+
 async def call_claude(
     model: str,
     system: str,

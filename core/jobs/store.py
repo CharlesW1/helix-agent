@@ -279,7 +279,7 @@ class JobStore:
             params.append(user_state)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         cur = await self._db.execute(
-            f"SELECT j.*, s.score, s.rationale, s.missing_skills "
+            f"SELECT j.*, s.score, s.rationale, s.missing_skills, s.model "
             f"FROM jobs j LEFT JOIN scores s ON j.id = s.job_id{where} "
             f"ORDER BY j.first_seen_at DESC",
             params,
@@ -289,7 +289,7 @@ class JobStore:
 
     async def get_job(self, job_id: int) -> dict | None:
         cur = await self._db.execute(
-            "SELECT j.*, s.score, s.rationale, s.missing_skills "
+            "SELECT j.*, s.score, s.rationale, s.missing_skills, s.model "
             "FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
             "WHERE j.id = ?",
             (job_id,),
