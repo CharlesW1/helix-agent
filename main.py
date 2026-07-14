@@ -22,7 +22,7 @@ def _get_version() -> str:
     import subprocess
     try:
         log = subprocess.check_output(
-            ["git", "log", "--oneline", "-50"],
+            ["git", "log", "--oneline", "-500"],
             cwd=Path(__file__).parent,
             stderr=subprocess.DEVNULL,
             text=True,
