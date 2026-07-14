@@ -425,6 +425,14 @@ async def handle_slash(
         await send_fn("🛑 Stopped. Any in-flight request for this session has been cancelled.")
         return True
 
+    # ── /leetcode ──────────────────────────────────────────────────────────
+    if cmd == "/leetcode":
+        if args.strip() == "trial":
+            await send_fn("LeetCode rich controls require the native Discord slash command (`/leetcode trial`).")
+        else:
+            await send_fn("Unknown LeetCode command. Try `/leetcode trial` as a native slash command.")
+        return True
+
     # ── Check custom commands ──────────────────────────────────────────────
     commands_dir = Path(cfg.workspace_path) / "commands"
     if commands_dir.exists():

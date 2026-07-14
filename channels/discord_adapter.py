@@ -640,3 +640,49 @@ class DiscordAdapter(ChannelAdapter):
             await _simple(interaction, f"/tasks cancel {task_id}")
 
         tree.add_command(tasks_group)
+
+        leetcode_group = app_commands.Group(
+            name="leetcode",
+            description="LeetCode practice commands",
+            allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+            allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+        )
+
+        @leetcode_group.command(name="trial", description="Send a LeetCode practice trial")
+        async def _leetcode_trial(interaction: discord.Interaction):
+            cfg = get_config()
+            if not cfg.discord.enabled:
+                await interaction.response.send_message("Discord integration is disabled.", ephemeral=True)
+                return
+
+            sender_id = str(interaction.user.id)
+            if interaction.guild_id is not None:
+                guild_channels = cfg.discord.guild_channels
+                if guild_channels and str(interaction.channel_id) not in guild_channels:
+                    await interaction.response.send_message(
+                        "This command isn't available in this channel.", ephemeral=True
+                    )
+                    return
+            deny_reason = self.auth.check_discord(sender_id)
+            if deny_reason:
+                await interaction.response.send_message("You're not authorized to use this bot.", ephemeral=True)
+                return
+
+            is_dm = interaction.guild_id is None
+            channel = "discord_dm" if is_dm else "discord_guild"
+            if not is_owner_sender(channel, sender_id):
+                await interaction.response.send_message("Only the owner can trigger a LeetCode trial.", ephemeral=True)
+                return
+
+            await interaction.response.defer(thinking=True)
+            from core.leetcode import generate_trial, LeetCodeTrialView
+            try:
+                challenge_text = await generate_trial()
+                view = LeetCodeTrialView(original_user_id=interaction.user.id)
+                message = await interaction.followup.send(challenge_text, view=view, wait=True)
+                view.attach_message(message)
+            except Exception as e:
+                logger.error(f"Failed to send LeetCode trial: {e}", exc_info=True)
+                await interaction.followup.send("Failed to generate trial.")
+
+        tree.add_command(leetcode_group)

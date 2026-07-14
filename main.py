@@ -332,6 +332,54 @@ def _ensure_venv():
     os.execv(str(venv_python), [str(venv_python), *sys.argv])
 
 
+async def _run_leetcode_trial_cmd():
+    from contextlib import suppress
+    from core.config import load_config
+    from security.secrets import get_secret
+    import discord
+    from core.leetcode import generate_trial, LeetCodeTrialView
+
+    cfg = load_config()
+    token = get_secret("DISCORD_TOKEN")
+    if not token:
+        print("DISCORD_TOKEN not set")
+        sys.exit(1)
+
+    user_id_str = cfg.notifications.discord_user_id
+    if not user_id_str:
+        print("notifications.discord_user_id not configured in config")
+        sys.exit(1)
+    if str(user_id_str) != str(cfg.discord.owner_id):
+        print("notifications.discord_user_id must match discord.owner_id for leetcode-trial")
+        sys.exit(1)
+
+    intents = discord.Intents.default()
+    client = discord.Client(intents=intents)
+
+    await client.login(token)
+    client_task = asyncio.create_task(client.connect(reconnect=True))
+    try:
+        await asyncio.wait_for(client.wait_until_ready(), timeout=30)
+        print(f"Logged in as {client.user}. Preparing LeetCode trial...")
+        challenge_text = await generate_trial()
+        user_id = int(user_id_str)
+        user = await client.fetch_user(user_id)
+        dm = await user.create_dm()
+        view = LeetCodeTrialView(original_user_id=user_id)
+        message = await dm.send(challenge_text, view=view)
+        view.attach_message(message)
+        print("Trial sent successfully; controls expire in 10 minutes.")
+        # Keep the gateway alive for the full component lifetime. View.wait()
+        # may return immediately for a directly-sent DM before Discord has
+        # registered the view with the client's store.
+        await asyncio.sleep(view.timeout or 600)
+    except Exception as e:
+        print(f"Failed to send trial: {e}")
+    finally:
+        await client.close()
+        with suppress(asyncio.CancelledError):
+            await client_task
+
 if __name__ == "__main__":
     # Bootstrap venv before any project imports
     _ensure_venv()
@@ -353,6 +401,9 @@ if __name__ == "__main__":
             sys.exit(0)
         elif cmd == "help":
             print(__doc__)
+            sys.exit(0)
+        elif cmd == "leetcode-trial":
+            asyncio.run(_run_leetcode_trial_cmd())
             sys.exit(0)
 
     asyncio.run(main())
