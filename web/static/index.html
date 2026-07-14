@@ -1093,7 +1093,7 @@
         <!-- List View -->
         <div x-show="jobsView === 'list'">
           <div class="flex items-center justify-between mb-4">
-            <div class="flex gap-3">
+            <div class="flex gap-3 items-center flex-wrap">
               <label class="text-sm flex items-center text-slate-300">Min Score
                 <input class="input-base ml-2 p-1.5 w-16 text-center text-xs" type="number" x-model="jobsFilters.minScore" @change="loadJobs()">
               </label>
@@ -1110,6 +1110,14 @@
                   <option :value="c.id" x-text="c.name"></option>
                 </template>
               </select>
+              <div class="flex items-center gap-1 border-l border-slate-700 pl-3 ml-1">
+                <select class="input-base p-1.5 text-xs text-slate-300 cursor-pointer" x-model="jobsSort.field" @change="jobsSort.dir = (jobsSort.field === 'title' ? 'asc' : 'desc')">
+                  <option value="score">Sort by Score</option>
+                  <option value="date">Sort by Date</option>
+                  <option value="title">Sort by Title</option>
+                </select>
+                <button type="button" @click="jobsSort.dir = jobsSort.dir === 'asc' ? 'desc' : 'asc'" class="input-base p-1.5 text-xs text-slate-300 hover:text-slate-200 cursor-pointer flex items-center justify-center w-8" x-text="jobsSort.dir === 'asc' ? '↑' : '↓'" title="Toggle sort direction"></button>
+              </div>
             </div>
             <button @click="runJobsNow()" :disabled="jobsStatus?.running" class="btn-primary px-4 py-1.5 text-sm">Run now</button>
           </div>
@@ -1129,7 +1137,7 @@
           </div>
 
           <div class="space-y-3">
-            <template x-for="job in jobs" :key="job.id">
+            <template x-for="job in sortedJobs()" :key="job.id">
               <div class="card p-5 cursor-pointer hover:bg-white/[0.02] transition" @click="job._expanded = !job._expanded">
                 <div class="flex justify-between gap-4">
                   <div class="min-w-0 flex-1">
@@ -1486,6 +1494,7 @@ function helixApp() {
     jobsLoading: { list: false, companies: false, settings: false },
     jobsError: { list: '', companies: '', settings: '' },
     jobs: [], jobsStatus: {}, jobsFilters: { minScore: 0, state: '', companyId: '' },
+    jobsSort: { field: 'score', dir: 'desc' },
     companies: [], newCompany: { name: '', adapter: 'greenhouse', adapter_config: '{}' },
     jobsSettings: { enabled: false, schedule: '', score_threshold: 70, scorer_backend: '', scorer_model: '' },
     jobsRunResult: null,
@@ -1783,6 +1792,24 @@ function helixApp() {
       const r = await this.api(`/api/jobs/${id}/state`, {method:'PATCH', body:JSON.stringify({state})}); 
       if (!r.ok) this.jobsError.list = (await r.json()).detail || 'Could not update state'; 
       else await this.loadJobs(); 
+    },
+    sortedJobs() {
+      return [...this.jobs].sort((a, b) => {
+        let valA, valB;
+        if (this.jobsSort.field === 'score') {
+          valA = a.score !== null ? a.score : (this.jobsSort.dir === 'desc' ? -Infinity : Infinity);
+          valB = b.score !== null ? b.score : (this.jobsSort.dir === 'desc' ? -Infinity : Infinity);
+        } else if (this.jobsSort.field === 'date') {
+          valA = a.first_seen_at || '';
+          valB = b.first_seen_at || '';
+        } else {
+          valA = (a.title || '').toLowerCase();
+          valB = (b.title || '').toLowerCase();
+        }
+        if (valA < valB) return this.jobsSort.dir === 'asc' ? -1 : 1;
+        if (valA > valB) return this.jobsSort.dir === 'asc' ? 1 : -1;
+        return 0;
+      });
     },
     async loadCompanies() {
       this.jobsLoading.companies = true; this.jobsError.companies = '';
