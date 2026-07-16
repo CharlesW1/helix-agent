@@ -515,7 +515,8 @@ def make_cfg_with_jobs(**overrides):
     )
     for key, value in overrides.items():
         setattr(jobs, key, value)
-    return types.SimpleNamespace(jobs=jobs, timezone="America/Los_Angeles")
+    models = types.SimpleNamespace(resolve=lambda m: m)
+    return types.SimpleNamespace(jobs=jobs, timezone="America/Los_Angeles", models=models)
 
 
 @pytest.mark.asyncio
@@ -642,3 +643,250 @@ async def test_list_jobs_pagination(store):
     # order is first_seen_at DESC, id DESC
     assert paginated[0]["id"] == 3
     assert paginated[1]["id"] == 2
+# --- area 1: Runs table ---
+@pytest.mark.asyncio
+async def test_store_runs_crud_and_pruning(store, monkeypatch):
+    import datetime as dt
+    run1 = await store.create_run("manual")
+    runs = await store.get_recent_runs(10)
+    assert runs[0]["id"] == run1
+    assert runs[0]["status"] == "running"
+
+    await store.update_run(run1, "success", {"new_jobs": 5})
+    runs = await store.get_recent_runs(10)
+    assert runs[0]["status"] == "success"
+    assert runs[0]["finished_at"] is not None
+    assert json.loads(runs[0]["summary_json"])["new_jobs"] == 5
+
+    for _ in range(205):
+        await store.record_skipped_run("scheduled")
+    
+    runs = await store.get_recent_runs(300)
+    assert len(runs) == 200
+    assert runs[0]["status"] == "skipped"
+    assert run1 not in [r["id"] for r in runs]
+
+    run_stale = await store.create_run("manual")
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp() + 86401
+    
+    class MockDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.datetime.fromtimestamp(now_ts, tz=tz)
+    
+    monkeypatch.setattr("core.jobs.store.datetime", MockDatetime)
+    
+    stale_runs = await store.get_recent_runs(10)
+    stale = next(r for r in stale_runs if r["id"] == run_stale)
+    assert stale["status"] == "failed"
+
+# --- area 2: Run status derivation ---
+@pytest.mark.asyncio
+async def test_service_run_status_derivation(store, monkeypatch, tmp_path):
+    await store.upsert_company("C1", "greenhouse", {"slug": "c1"})
+    await store.upsert_company("C2", "lever", {"slug": "c2"})
+
+    class FailAdapter:
+        async def fetch(self, cfg, client): raise RuntimeError("fail")
+    class OkAdapter:
+        async def fetch(self, cfg, client): return FetchResult([], True, [])
+
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)), AsyncMock())
+    
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "overflow": 0})):
+            monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: FailAdapter())
+            await service.run("manual")
+            runs = await store.get_recent_runs(1)
+            assert runs[0]["status"] == "failed"
+
+            def mixed_get(name):
+                return FailAdapter() if name == "greenhouse" else OkAdapter()
+            monkeypatch.setattr("core.jobs.service.get_adapter", mixed_get)
+            await service.run("manual")
+            runs = await store.get_recent_runs(1)
+            assert runs[0]["status"] == "partial"
+
+            monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: OkAdapter())
+            await service.run("manual")
+            runs = await store.get_recent_runs(1)
+            assert runs[0]["status"] == "success"
+
+# --- area 3: Health alerting ---
+@pytest.mark.asyncio
+async def test_health_alerting_transitions(store):
+    notifier = AsyncMock()
+    notifier.notify.return_value = True
+    service = JobMonitorService(store, None, notifier)
+
+    run1 = await store.create_run("manual")
+    await store.update_run(run1, "failed", {"errors": ["e1"]})
+    await service._send_health_alert(run1, "failed", {"errors": ["e1"]})
+    assert notifier.notify.call_count == 1
+    assert "Job monitor run failed" in notifier.notify.call_args[0][0]
+    notifier.notify.reset_mock()
+
+    run2 = await store.create_run("manual")
+    await store.update_run(run2, "failed", {"errors": ["e2"]})
+    await service._send_health_alert(run2, "failed", {"errors": ["e2"]})
+    assert notifier.notify.call_count == 0
+
+    run3 = await store.create_run("manual")
+    await store.update_run(run3, "success", {})
+    await service._send_health_alert(run3, "success", {})
+    assert notifier.notify.call_count == 1
+    assert "Job monitor recovered" in notifier.notify.call_args[0][0]
+    notifier.notify.reset_mock()
+
+    run4 = await store.create_run("manual")
+    await store.update_run(run4, "success", {})
+    await service._send_health_alert(run4, "success", {})
+    notifier.notify.reset_mock()
+    
+    await store.record_skipped_run("scheduled")
+    run5 = await store.create_run("manual")
+    await store.update_run(run5, "failed", {"errors": ["e5"]})
+    await service._send_health_alert(run5, "failed", {"errors": ["e5"]})
+    assert notifier.notify.call_count == 1
+    assert "Job monitor run failed" in notifier.notify.call_args[0][0]
+
+# --- area 4: Atomic start ---
+@pytest.mark.asyncio
+async def test_service_concurrent_start_executes(store):
+    import asyncio
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
+    
+    async def slow_run(source):
+        await asyncio.sleep(0) # yield
+        return {"fetched": 0, "errors": [], "new_jobs": 0, "scored": 0, "failed": 0, "matched_jobs": 0, "sent": 0}
+        
+    with patch.object(service, "_run", side_effect=slow_run):
+        assert service.start("manual") is True
+        assert service.start("manual") is False
+        
+        assert await service.run(source="scheduled") is None
+        runs = await store.get_recent_runs(1)
+        assert runs[0]["status"] == "skipped"
+        
+        await service._task
+
+# --- area 5: Rescore ---
+@pytest.mark.asyncio
+async def test_stale_scores(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "j1"), make_job(cid, "j2"), make_job(cid, "j3")], True, []))
+    jobs = await store.list_jobs()
+    
+    await store.save_score(jobs[0]["id"], 90, "a", "b", "m1", "v1", "hash1")
+    await store.save_score(jobs[1]["id"], 80, "a", "b", "m1", "v1", "hash_old")
+    await store.save_score(jobs[2]["id"], 70, "a", "b", "m1", "v_old", "hash1")
+    
+    await store.mark_notified([jobs[1]["id"]])
+
+    await store._db.execute("UPDATE jobs SET closed_at=? WHERE id=?", ("2023", jobs[2]["id"]))
+    await store._db.commit()
+
+    assert await store.count_stale_scores("hash1", "v1") == 1
+    assert await store.reset_stale_scores("hash1", "v1") == 1
+    
+    unscored = await store.unscored_jobs(10)
+    unscored_ids = [j["id"] for j in unscored]
+    assert jobs[1]["id"] in unscored_ids
+    assert jobs[0]["id"] not in unscored_ids
+    assert jobs[2]["id"] not in unscored_ids
+    
+    j2_db = await store.get_job(jobs[1]["id"])
+    assert j2_db["notified_at"] is not None
+
+# --- area 6: Digest ---
+@pytest.mark.asyncio
+async def test_digest_jobs_sent_matches_confirmed(store):
+    from core.jobs.digest import send_digest
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "j1", title="A"), make_job(cid, "j2", title="B")], True, []))
+    jobs = await store.list_jobs()
+    await store.save_score(jobs[0]["id"], 90, "a", "b", "m", "v", "h")
+    await store.save_score(jobs[1]["id"], 85, "a", "b", "m", "v", "h")
+    
+    class MockNotifier:
+        async def notify(self, msg):
+            assert f"#{jobs[0]['id']} " in msg or f"#{jobs[1]['id']} " in msg
+            return True
+            
+    res = await send_digest(store, MockNotifier(), threshold=70)
+    assert res["jobs_sent"] == 2
+    
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "j3")], True, []))
+    jobs = await store.list_jobs()
+    j3 = next(j for j in jobs if j["external_id"] == "j3")
+    await store.save_score(j3["id"], 95, "a", "b", "m", "v", "h")
+    
+    class RejectNotifier:
+        async def notify(self, msg): return False
+        
+    res2 = await send_digest(store, RejectNotifier(), threshold=70)
+    assert res2["jobs_sent"] == 0
+
+# --- area 7: Enrichment ---
+@pytest.mark.asyncio
+async def test_enrich_descriptions(store, monkeypatch):
+    await store.upsert_company("C", "greenhouse", {"slug": "c"})
+    
+    jobs = [make_job(1, f"short{i}", description="short") for i in range(11)]
+    jobs.append(make_job(1, "long", description="x" * 250))
+    await store.sync_jobs(1, FetchResult(jobs, True, []))
+    
+    fetch_calls = []
+    class EnrichingAdapter:
+        async def fetch_description(self, job, client):
+            fetch_calls.append(job.external_id)
+            if job.external_id == "short8":
+                raise RuntimeError("fetch err")
+            if job.external_id == "short9":
+                return None
+            return f"enriched_{job.external_id}"
+            
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: EnrichingAdapter())
+    
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
+    summary = {"warnings": []}
+    
+    await service._enrich_descriptions(AsyncMock(), [{"id": 1, "adapter": "greenhouse"}], summary)
+    
+    assert "long" not in fetch_calls
+    assert len(fetch_calls) == 10
+    
+    all_jobs = await store.list_jobs()
+    for j in all_jobs:
+        if j["external_id"] in fetch_calls:
+            if j["external_id"] == "short8":
+                assert j["description"] == "short"
+                assert any("Enrichment failed" in w for w in summary["warnings"])
+            elif j["external_id"] == "short9":
+                assert j["description"] == "short"
+            else:
+                assert j["description"] == f"enriched_{j['external_id']}"
+        else:
+            assert "enriched" not in j["description"]
+
+# --- area 9: google.py fetch_description ---
+@pytest.mark.asyncio
+async def test_google_fetch_description():
+    from core.jobs.adapters.custom.google import GoogleCareersAdapter
+    ad = GoogleCareersAdapter()
+    html_text = (FIXTURES / "google_detail.html").read_text()
+    
+    job = make_job(1, "123", url="https://www.google.com/job/123")
+    res = await ad.fetch_description(job, FakeClient(html_text))
+    assert "Software Engineer" in res
+    assert "Minimum qualifications" in res
+    assert "<" not in res
+    
+    class RaisingClient:
+        async def get(self, url, **kw):
+            raise RuntimeError("network")
+            
+    res_none = await ad.fetch_description(job, RaisingClient())
+    assert res_none is None
