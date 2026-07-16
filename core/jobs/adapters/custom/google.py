@@ -19,7 +19,7 @@ _LINK_RE = re.compile(r'"jobs/results/(\d+)-([^"?]*)')
 # [1]=title, [3]=responsibilities HTML, [4]=qualifications HTML,
 # [9]=locations [[display, [address], city, zip, state, country], ...],
 # [10]=about-the-job HTML. Verified against live pages 2026-07-16.
-_BLOB_RE = re.compile(r"AF_initDataCallback\(\{key: 'ds:1'.*?data:(\[.*?\]), sideChannel", re.DOTALL)
+_BLOB_RE = re.compile(r"AF_initDataCallback\(\{[^\[]{0,200}?key: 'ds:1'.*?data:(\[.*?\]), sideChannel", re.DOTALL)
 _DESCRIPTION_FIELDS = (4, 10, 3)  # qualifications first — they matter most to the scorer
 _MAX_DESCRIPTION_CHARS = 8000
 
@@ -70,7 +70,8 @@ class GoogleCareersAdapter:
 
     async def fetch(self, cfg: dict, client) -> FetchResult:
         cfg = self.config_schema(cfg)
-        seen, jobs, warnings = set(), [], []
+        by_id: dict[str, Job] = {}
+        warnings = []
         for q in cfg["queries"]:
             url = f"https://www.google.com/about/careers/applications/jobs/results?q={quote(q)}"
             if cfg.get("location"):
@@ -87,15 +88,21 @@ class GoogleCareersAdapter:
                     "locations/descriptions unavailable, page layout may have changed"
                 )
             for req_id, slug in matches:
-                if req_id in seen:
-                    continue
-                seen.add(req_id)
                 meta = embedded.get(req_id, {})
+                previous = by_id.get(req_id)
+                if previous is not None:
+                    # Keep the richer record: a later query's page may carry
+                    # blob data that an earlier (blobless) page lacked.
+                    if not (meta.get("description")
+                            and previous.description.startswith("(Google Careers listing:")):
+                        continue
                 title = meta.get("title") or slug.replace("-", " ").strip().title()
                 description = meta.get("description") or (
-                    f"(Google Careers listing: {title} — open URL for full description)"
+                    # Bounded so a long title can't push the placeholder past
+                    # the service's enrichment threshold (200 chars).
+                    f"(Google Careers listing: {title[:80]} — open URL for full description)"
                 )
-                jobs.append(Job(
+                by_id[req_id] = Job(
                     company_id=0,
                     external_id=req_id,
                     title=title,
@@ -104,8 +111,8 @@ class GoogleCareersAdapter:
                     location=meta.get("location") or cfg.get("location"),
                     department=None, posted_at=None,
                     raw_json=json.dumps({"query": q, "id": req_id, "slug": slug}),
-                ))
-        return FetchResult(jobs=jobs, complete=False, warnings=warnings)
+                )
+        return FetchResult(jobs=list(by_id.values()), complete=False, warnings=warnings)
 
     async def fetch_description(self, job, client) -> str | None:
         """Fetch the job detail page and return its plain text. Network/parse

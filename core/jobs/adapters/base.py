@@ -9,7 +9,9 @@ import httpx
 from core.jobs.models import FetchResult
 
 TIMEOUT = httpx.Timeout(15.0)
-_TAG_RE = re.compile(r"<[^>]+>")
+# Only strip real-looking tags (name starts with a letter or /) and comments,
+# so escaped literals like "&lt;5 ms&gt;" survive the unescape-then-strip order.
+_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>|<!--.*?-->", re.DOTALL)
 
 
 def strip_html(text: str) -> str:

@@ -330,6 +330,13 @@ async def test_google_adapter_parses_first_page():
     assert all(j.url.startswith("https://www.google.com/about/careers/") for j in res.jobs)
 
 
+def test_strip_html_preserves_escaped_literals():
+    from core.jobs.adapters.base import strip_html
+    # Escaped markup is stripped; escaped literal text like "<5 ms>" survives
+    assert strip_html("&lt;b&gt;bold&lt;/b&gt; and &lt;5 ms&gt; latency") == "bold and <5 ms> latency"
+    assert strip_html("<p>x</p><!-- hidden -->y") == "x y"
+
+
 @pytest.mark.asyncio
 async def test_google_adapter_reads_embedded_blob():
     """Results pages embed full job records (ds:1 blob): real locations and
