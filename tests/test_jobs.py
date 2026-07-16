@@ -119,6 +119,16 @@ async def test_upsert_company_is_idempotent(store):
 
 
 @pytest.mark.asyncio
+async def test_list_jobs_includes_company_name(store):
+    cid = await store.upsert_company("Acme", "greenhouse", {"slug": "acme"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    jobs = await store.list_jobs()
+    assert jobs[0]["company_name"] == "Acme"
+    detail = await store.get_job(jobs[0]["id"])
+    assert detail["company_name"] == "Acme"
+
+
+@pytest.mark.asyncio
 async def test_digest_excludes_closed_jobs(store):
     """Finding 2 coverage: closed jobs must not appear in digest_candidates."""
     cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})

@@ -1169,7 +1169,7 @@
                       <div class="font-semibold text-slate-200 truncate" x-text="job.title"></div>
                       <span x-show="job.attempts >= 3 && job.score === null" class="badge-paused !bg-red-500/10 !border-red-500/20 !text-red-400" title="Score failed">Score Failed</span>
                     </div>
-                    <div class="text-sm text-slate-500 truncate" x-text="job.location || 'Location unavailable'"></div>
+                    <div class="text-sm text-slate-500 truncate"><span class="text-slate-400" x-show="job.company_name" x-text="(job.company_name || '') + ' · '"></span><span x-text="job.location || 'Location unavailable'"></span></div>
                     <div x-show="job.attempts >= 3 && job.score === null" class="text-xs text-red-400 mt-1 truncate" x-text="'Error: ' + job.last_error"></div>
                   </div>
                   <div class="flex flex-col items-end flex-shrink-0 gap-2" @click.stop>

@@ -299,8 +299,9 @@ class JobStore:
         params.extend([limit, offset])
         cur = await self._db.execute(
             f"SELECT j.*, s.score, s.rationale, s.missing_skills, s.model, "
-            f"s.attempts, s.last_error "
-            f"FROM jobs j LEFT JOIN scores s ON j.id = s.job_id{where} "
+            f"s.attempts, s.last_error, c.name AS company_name "
+            f"FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
+            f"LEFT JOIN companies c ON c.id = j.company_id{where} "
             f"ORDER BY j.first_seen_at DESC, j.id DESC "
             f"LIMIT ? OFFSET ?",
             params,
@@ -311,8 +312,9 @@ class JobStore:
     async def get_job(self, job_id: int) -> dict | None:
         cur = await self._db.execute(
             "SELECT j.*, s.score, s.rationale, s.missing_skills, s.model, "
-            "s.attempts, s.last_error "
+            "s.attempts, s.last_error, c.name AS company_name "
             "FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
+            "LEFT JOIN companies c ON c.id = j.company_id "
             "WHERE j.id = ?",
             (job_id,),
         )
