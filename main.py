@@ -135,7 +135,25 @@ async def main():
     from core.jobs.store import JobStore
     job_store = JobStore(Path.home() / ".helix" / "jobs.db")
     await job_store.open()
-    job_service = JobMonitorService(job_store, load_config, notification_svc)
+
+    async def _jobs_context_note(note: str) -> None:
+        # Fresh config each call so a changed notification target applies
+        # without a restart (same contract as NotificationService.notify).
+        target = load_config().notifications.discord_user_id
+        if not target:
+            return
+        try:
+            session = await session_manager.get_or_create(
+                channel="discord_dm",
+                peer=str(target),
+            )
+            await session_manager.append_pending_context(session["session_id"], note)
+        except Exception as e:
+            logger.warning(f"Failed to append jobs context note: {e}")
+
+    job_service = JobMonitorService(
+        job_store, load_config, notification_svc, context_note=_jobs_context_note
+    )
 
     # ── Task queue ──────────────────────────────────────────────────────────
     from core.queue_manager import QueueManager
@@ -147,20 +165,6 @@ async def main():
     set_queue_manager(queue_manager)
     logger.info("Task queue started")
     set_job_store(job_store)
-
-    async def _jobs_context_note(note: str) -> None:
-        if not cfg.notifications.discord_user_id:
-            return
-        try:
-            session = await session_manager.get_or_create(
-                channel="discord_dm",
-                peer=str(cfg.notifications.discord_user_id)
-            )
-            await session_manager.append_pending_context(session["session_id"], note)
-        except Exception as e:
-            logger.warning(f"Failed to append jobs context note: {e}")
-
-    job_service._context_note = _jobs_context_note
 
     # ── Web Admin UI ────────────────────────────────────────────────────────
     from web.app import app as fastapi_app, init_web, init_jobs_web, _execute_cron

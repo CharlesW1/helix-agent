@@ -396,16 +396,25 @@ async def handle_slash(
 
     # ── /jobs ──────────────────────────────────────────────────────────────
     if cmd == "/jobs":
-        if not can_manage_session:
+        # allow_bash is the adapter's is_owner_sender() bit — jobs data is
+        # personal, so gate on owner, not can_manage_session (true for any
+        # authorized user in a 1:1 DM).
+        if not allow_bash:
             await send_fn("⛔ The /jobs command is owner-only.")
             return True
         if not _job_store:
             await send_fn("job monitor is not enabled")
             return True
 
+        _JOB_ACTIONS = {"dismiss": "dismissed", "interested": "interested", "applied": "applied"}
+
+        def _short_title(job: dict) -> str:
+            title = job.get("title") or "Untitled"
+            return title if len(title) <= 80 else title[:79] + "…"
+
         parts = args.split(None, 1)
         sub = parts[0].lower() if parts else ""
-        if sub in ("dismiss", "interested", "applied"):
+        if sub in _JOB_ACTIONS:
             if len(parts) < 2:
                 await send_fn(f"Usage: `/jobs {sub} <id>`")
                 return True
@@ -419,8 +428,12 @@ async def handle_slash(
             if not job:
                 await send_fn(f"job #{job_id} not found")
                 return True
-            await _job_store.set_user_state(job_id, sub)
-            await send_fn(f"✅ Job #{job_id} ({job['title']}) marked as {sub}.")
+            state = _JOB_ACTIONS[sub]
+            await _job_store.set_user_state(job_id, state)
+            await send_fn(f"✅ Job #{job_id} ({_short_title(job)}) marked as {state}.")
+            return True
+        if sub:
+            await send_fn("Usage: `/jobs` or `/jobs dismiss|interested|applied <id>`")
             return True
 
         # summary
@@ -443,7 +456,7 @@ async def handle_slash(
         try:
             import json
             summ = json.loads(run.get("summary_json", "{}"))
-        except:
+        except (ValueError, TypeError):
             pass
 
         f = summ.get("fetched", 0)
@@ -476,7 +489,7 @@ async def handle_slash(
             c_map = {c["id"]: c["name"] for c in companies}
             for j in top_matches:
                 cname = c_map.get(j["company_id"], "Unknown")
-                lines.append(f"`#{j['id']}` {j['title']} @ {cname} — score `{j['score']}` [{j['user_state']}]")
+                lines.append(f"`#{j['id']}` {_short_title(j)} @ {cname} — score `{j['score']}` [{j['user_state']}]")
 
         await send_fn("\n".join(lines))
         return True

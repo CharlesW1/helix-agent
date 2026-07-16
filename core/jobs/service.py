@@ -136,27 +136,34 @@ class JobMonitorService:
                 summary["errors"].append(message)
                 logger.warning(message)
 
+        confirmed_candidates = []
         try:
             sent_result = await digest.send_digest(
                 self.store, self._notifier, jobs_cfg.score_threshold
             )
             summary["sent"] = sent_result["sent"]
             summary["matched_jobs"] = sent_result["jobs_sent"]
+            confirmed_candidates = sent_result.get("confirmed_candidates", [])
             if sent_result.get("failed_chunks"):
                 message = f"Digest delivery failed for {sent_result['failed_chunks']} message(s)"
                 summary["errors"].append(message)
                 logger.warning(message)
-            elif sent_result["jobs_sent"] > 0 and self._context_note:
-                dt_iso = datetime.now(timezone.utc).isoformat()
-                lines = [f"[job monitor] digest sent {dt_iso}:"]
-                for c in sent_result["confirmed_candidates"]:
-                    lines.append(f"#{c['id']} {c.get('title', 'Unknown')} @ {c.get('company_name', 'Unknown')} ({c.get('score', 0)})")
-                lines.append("— user replies may reference these #ids; jobs DB: ~/.helix/jobs.db")
-                await self._context_note("\n".join(lines))
         except Exception as exc:
             message = f"Digest failed: {exc}"
             summary["errors"].append(message)
             logger.warning(message)
+
+        # Context note covers every confirmed-sent job (even when other chunks
+        # failed), and its own failure must never mark the run unhealthy.
+        if confirmed_candidates and self._context_note:
+            try:
+                lines = [f"[job monitor] digest sent {_now()}:"]
+                for c in confirmed_candidates:
+                    lines.append(f"#{c['id']} {c.get('title', 'Unknown')} @ {c.get('company_name', 'Unknown')} ({c.get('score', 0)})")
+                lines.append("— user replies may reference these #ids; jobs DB: ~/.helix/jobs.db")
+                await self._context_note("\n".join(lines))
+            except Exception as exc:
+                logger.warning(f"Digest context note failed: {exc}")
 
         if enabled and fetch_errors == len(enabled):
             status = "failed"

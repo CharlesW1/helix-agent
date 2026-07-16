@@ -718,7 +718,7 @@ class TestSlashCommands:
             handled = await handle_slash(
                 "/jobs", "discord", "user1",
                 self._make_session_manager(), self._make_agent_loop(), send,
-                can_manage_session=False
+                allow_bash=False, can_manage_session=True
             )
         assert handled is True
         assert any("owner-only" in r for r in responses)
@@ -758,7 +758,7 @@ class TestSlashCommands:
         cfg = _make_temp_config(tmp_path)
         
         job_store = MagicMock()
-        job_store.get_job = AsyncMock(return_value={"id": 1, "title": "SWE"})
+        job_store.get_job = AsyncMock(return_value={"id": 1, "title": "SWE " * 60})
         job_store.set_user_state = AsyncMock()
 
         with patch("channels.slash_commands.get_config", return_value=cfg):
@@ -767,13 +767,40 @@ class TestSlashCommands:
             handled = await handle_slash(
                 "/jobs dismiss 1", "discord", "user1",
                 self._make_session_manager(), self._make_agent_loop(), send,
-                can_manage_session=True
+                allow_bash=True, can_manage_session=True
             )
             set_job_store(None)
 
         assert handled is True
-        assert job_store.set_user_state.call_count == 1
-        assert any("marked as dismiss" in r for r in responses)
+        # 'dismiss' maps to the canonical 'dismissed' state used by the API/UI
+        job_store.set_user_state.assert_awaited_once_with(1, "dismissed")
+        assert any("marked as dismissed" in r for r in responses)
+        # Long titles are truncated so replies stay within one Discord message
+        assert all(len(r) < 1900 for r in responses)
+
+    @pytest.mark.anyio
+    async def test_jobs_command_rejects_bare_id_and_unknown_sub(self, tmp_path):
+        responses = []
+        async def send(text): responses.append(text)
+        cfg = _make_temp_config(tmp_path)
+        job_store = MagicMock()
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            from channels.slash_commands import handle_slash, set_job_store
+            set_job_store(job_store)
+            # Native '/jobs job_id:123' without an action arrives as '/jobs 123'
+            await handle_slash(
+                "/jobs 123", "discord", "user1",
+                self._make_session_manager(), self._make_agent_loop(), send,
+                allow_bash=True, can_manage_session=True
+            )
+            await handle_slash(
+                "/jobs bogus", "discord", "user1",
+                self._make_session_manager(), self._make_agent_loop(), send,
+                allow_bash=True, can_manage_session=True
+            )
+            set_job_store(None)
+        assert len(responses) == 2 and all("Usage" in r for r in responses)
+        job_store.get_last_run.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

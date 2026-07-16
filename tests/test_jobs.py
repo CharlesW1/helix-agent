@@ -736,6 +736,44 @@ async def test_delivery_and_scorer_failures_mark_run_partial(store, tmp_path, mo
     assert any("Digest delivery failed" in e for e in summary["errors"])
 
 
+@pytest.mark.asyncio
+async def test_context_note_partial_delivery_and_note_failure(store, tmp_path, monkeypatch):
+    """The digest context note fires for confirmed jobs even when other chunks
+    failed, and a failing note callback never degrades the run status."""
+    await store.upsert_company("A", "greenhouse", {"slug": "a"})
+
+    class OkAdapter:
+        async def fetch(self, cfg, client): return FetchResult([], True, [])
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: OkAdapter())
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+
+    notes = []
+    async def note(text): notes.append(text)
+
+    digest_result = {"sent": 1, "jobs_sent": 1, "failed_chunks": 1, "overflow": 0,
+                     "confirmed_candidates": [{"id": 7, "title": "SWE", "company_name": "A", "score": 90}]}
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)),
+                                AsyncMock(), context_note=note)
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value=digest_result)):
+            await service.run("manual")
+    assert len(notes) >= 1 and "#7 SWE @ A (90)" in notes[0]
+
+    async def bad_note(text): raise RuntimeError("session gone")
+    clean_result = {"sent": 1, "jobs_sent": 1, "failed_chunks": 0, "overflow": 0,
+                    "confirmed_candidates": [{"id": 8, "title": "SWE", "company_name": "A", "score": 91}]}
+    service2 = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)),
+                                 AsyncMock(), context_note=bad_note)
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value=clean_result)):
+            summary = await service2.run("manual")
+    runs = await store.get_recent_runs(1)
+    assert runs[0]["status"] == "success"
+    assert not any("session gone" in e for e in summary["errors"])
+
+
 # --- area 3: Health alerting ---
 @pytest.mark.asyncio
 async def test_health_alerting_transitions(store):

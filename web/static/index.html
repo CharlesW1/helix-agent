@@ -1084,31 +1084,32 @@
           </div>
           <div x-show="jobsStatus?.running" class="text-blue-400 font-semibold animate-pulse">Running now...</div>
           <div x-show="!jobsStatus?.running && jobsStatus?.next_run">Next: <span class="text-slate-300" x-text="jobsStatus?.next_run ? new Date(jobsStatus.next_run).toLocaleString() : '—'"></span></div>
-          <div x-show="!jobsStatus?.running && jobsStatus?.last_run?.started_at" class="relative" x-data="{ showRuns: false }">
-            <span class="cursor-pointer text-slate-300 border-b border-dashed border-slate-600 hover:text-white" @click="showRuns = !showRuns">
+          <div x-show="!jobsStatus?.running && jobsStatus?.last_run?.started_at">
+            <span class="cursor-pointer text-slate-300 border-b border-dashed border-slate-600 hover:text-white" @click="jobsShowRuns = !jobsShowRuns">
               Last: <span x-text="new Date(jobsStatus.last_run.started_at).toLocaleString()"></span>
               <span class="ml-1" :class="{'text-green-400': jobsStatus.last_run.status === 'success', 'text-yellow-400': jobsStatus.last_run.status === 'partial', 'text-red-400': jobsStatus.last_run.status === 'failed', 'text-slate-400': jobsStatus.last_run.status === 'skipped'}" x-text="`[${jobsStatus.last_run.status}]`"></span>
+              <span class="ml-1 text-slate-500" x-text="jobsShowRuns ? '▴' : '▾'"></span>
             </span>
-            <div x-show="showRuns" @click.away="showRuns = false" class="absolute top-full mt-2 left-0 w-80 bg-slate-800 border border-slate-700 rounded-md shadow-xl z-50 overflow-hidden">
-              <div class="max-h-64 overflow-y-auto">
-                <template x-for="run in (jobsStatus?.recent_runs || [])" :key="run.id">
-                  <div class="px-3 py-2 border-b border-slate-700 last:border-0 text-xs hover:bg-slate-700/50">
-                    <div class="flex justify-between items-center mb-1">
-                      <span class="text-slate-300 font-medium" x-text="new Date(run.started_at).toLocaleString()"></span>
-                      <span :class="{'text-green-400': run.status === 'success', 'text-yellow-400': run.status === 'partial', 'text-red-400': run.status === 'failed', 'text-slate-500': run.status === 'skipped', 'text-blue-400': run.status === 'running'}" x-text="run.status"></span>
-                    </div>
-                    <div class="text-slate-500">
-                      <span x-text="run.source"></span>
-                      <template x-if="run.summary_json && run.summary_json !== '{}'">
-                        <span x-text="` — fetched ${JSON.parse(run.summary_json).fetched || 0}, scored ${JSON.parse(run.summary_json).scored || 0}`"></span>
-                      </template>
-                    </div>
-                  </div>
-                </template>
-              </div>
-            </div>
           </div>
           <div>Unscored: <span class="text-slate-300 font-semibold" x-text="jobsStatus?.unscored ?? 0"></span></div>
+        </div>
+      </div>
+
+      <div x-show="jobsShowRuns" x-cloak class="card mb-5 overflow-hidden">
+        <div class="px-4 py-2 border-b border-slate-700/50 text-xs font-semibold text-slate-400">Recent runs</div>
+        <div class="max-h-64 overflow-y-auto">
+          <template x-for="run in (jobsStatus?.recent_runs || [])" :key="run.id">
+            <div class="px-4 py-2 border-b border-slate-700/50 last:border-0 text-xs hover:bg-slate-700/30 flex items-center justify-between gap-4">
+              <span class="text-slate-300 font-medium whitespace-nowrap" x-text="new Date(run.started_at).toLocaleString()"></span>
+              <span class="text-slate-500 flex-1">
+                <span x-text="run.source"></span>
+                <template x-if="run.summary_json && run.summary_json !== '{}'">
+                  <span x-text="` — fetched ${JSON.parse(run.summary_json).fetched || 0}, new ${JSON.parse(run.summary_json).new_jobs || 0}, scored ${JSON.parse(run.summary_json).scored || 0}, matched ${JSON.parse(run.summary_json).matched_jobs || 0}`"></span>
+                </template>
+              </span>
+              <span :class="{'text-green-400': run.status === 'success', 'text-yellow-400': run.status === 'partial', 'text-red-400': run.status === 'failed', 'text-slate-500': run.status === 'skipped', 'text-blue-400': run.status === 'running'}" x-text="run.status"></span>
+            </div>
+          </template>
         </div>
       </div>
 
@@ -1523,7 +1524,7 @@ function helixApp() {
     jobsSort: { field: 'score', dir: 'desc' },
     companies: [], newCompany: { name: '', adapter: 'greenhouse', adapter_config: '{}' },
     jobsSettings: { enabled: false, schedule: '', score_threshold: 70, scorer_backend: '', scorer_model: '' },
-    jobsRunResult: null,
+    jobsRunResult: null, jobsShowRuns: false,
     // Files
     fileTree: null,
     fileTreeFlat: [],

@@ -92,9 +92,11 @@ class DiscordAdapter(ChannelAdapter):
             await self._client.close()
 
     async def send_message(self, recipient_id: str, text: str, **kwargs) -> None:
-        """Send a DM to a user by snowflake ID."""
+        """Send a DM to a user by snowflake ID. Raises on failure — callers
+        (NotificationService) rely on the exception to report delivery
+        truthfully; swallowing it here falsely confirms digest sends."""
         if not self._client:
-            return
+            raise RuntimeError("Discord client not started")
         try:
             user = await self._client.fetch_user(int(recipient_id))
             dm = await user.create_dm()
@@ -102,6 +104,7 @@ class DiscordAdapter(ChannelAdapter):
                 await dm.send(part, suppress_embeds=True)
         except Exception as e:
             logger.error(f"Failed to send Discord DM to {recipient_id}: {e}")
+            raise
 
     async def _send_to_channel(self, channel_obj, text: str) -> None:
         for part in self._split_message(text):

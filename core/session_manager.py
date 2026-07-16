@@ -270,8 +270,12 @@ class SessionManager:
         context_block = existing if existing else await self._build_context_block(session_id)
 
         async with self._lock:
+            # COALESCE: if something (e.g. a jobs context note) landed in
+            # pending_context between the unlocked read above and now, keep it
+            # instead of clobbering it with the stale value we computed.
             await self._db.execute(
-                "UPDATE sessions SET model=?, claude_session_id=NULL, pending_context=? WHERE session_id=?",
+                "UPDATE sessions SET model=?, claude_session_id=NULL, "
+                "pending_context=COALESCE(pending_context, ?) WHERE session_id=?",
                 (model_id, context_block, session_id),
             )
             await self._db.commit()
