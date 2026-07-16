@@ -1084,7 +1084,30 @@
           </div>
           <div x-show="jobsStatus?.running" class="text-blue-400 font-semibold animate-pulse">Running now...</div>
           <div x-show="!jobsStatus?.running && jobsStatus?.next_run">Next: <span class="text-slate-300" x-text="jobsStatus?.next_run ? new Date(jobsStatus.next_run).toLocaleString() : '—'"></span></div>
-          <div x-show="!jobsStatus?.running && jobsStatus?.last_run?.time">Last: <span class="text-slate-300" x-text="jobsStatus?.last_run?.time ? new Date(jobsStatus.last_run.time).toLocaleString() : '—'"></span></div>
+          <div x-show="!jobsStatus?.running && jobsStatus?.last_run?.started_at" class="relative" x-data="{ showRuns: false }">
+            <span class="cursor-pointer text-slate-300 border-b border-dashed border-slate-600 hover:text-white" @click="showRuns = !showRuns">
+              Last: <span x-text="new Date(jobsStatus.last_run.started_at).toLocaleString()"></span>
+              <span class="ml-1" :class="{'text-green-400': jobsStatus.last_run.status === 'success', 'text-yellow-400': jobsStatus.last_run.status === 'partial', 'text-red-400': jobsStatus.last_run.status === 'failed', 'text-slate-400': jobsStatus.last_run.status === 'skipped'}" x-text="`[${jobsStatus.last_run.status}]`"></span>
+            </span>
+            <div x-show="showRuns" @click.away="showRuns = false" class="absolute top-full mt-2 left-0 w-80 bg-slate-800 border border-slate-700 rounded-md shadow-xl z-50 overflow-hidden">
+              <div class="max-h-64 overflow-y-auto">
+                <template x-for="run in (jobsStatus?.recent_runs || [])" :key="run.id">
+                  <div class="px-3 py-2 border-b border-slate-700 last:border-0 text-xs hover:bg-slate-700/50">
+                    <div class="flex justify-between items-center mb-1">
+                      <span class="text-slate-300 font-medium" x-text="new Date(run.started_at).toLocaleString()"></span>
+                      <span :class="{'text-green-400': run.status === 'success', 'text-yellow-400': run.status === 'partial', 'text-red-400': run.status === 'failed', 'text-slate-500': run.status === 'skipped', 'text-blue-400': run.status === 'running'}" x-text="run.status"></span>
+                    </div>
+                    <div class="text-slate-500">
+                      <span x-text="run.source"></span>
+                      <template x-if="run.summary_json && run.summary_json !== '{}'">
+                        <span x-text="` — fetched ${JSON.parse(run.summary_json).fetched || 0}, scored ${JSON.parse(run.summary_json).scored || 0}`"></span>
+                      </template>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
           <div>Unscored: <span class="text-slate-300 font-semibold" x-text="jobsStatus?.unscored ?? 0"></span></div>
         </div>
       </div>
@@ -1127,7 +1150,7 @@
           
           <div x-show="jobsRunResult" class="card p-4 mb-4 bg-blue-900/20 border-blue-500/30">
             <div class="text-sm font-semibold text-blue-300 mb-1">Run Complete</div>
-            <div class="text-xs text-slate-300">Fetched: <span x-text="jobsRunResult?.fetched ?? 0"></span> | New: <span x-text="jobsRunResult?.new ?? 0"></span> | Scored: <span x-text="jobsRunResult?.scored ?? 0"></span> | Sent: <span x-text="jobsRunResult?.sent ?? 0"></span></div>
+            <div class="text-xs text-slate-300">Fetched: <span x-text="jobsRunResult?.fetched ?? 0"></span> | New: <span x-text="jobsRunResult?.new_jobs ?? 0"></span> | Scored: <span x-text="jobsRunResult?.scored ?? 0"></span> | Sent: <span x-text="jobsRunResult?.matched_jobs ?? 0"></span></div>
             <div x-show="(jobsRunResult?.errors || []).length > 0" class="mt-2 text-xs text-red-400">
               <strong>Errors:</strong> <template x-for="err in (jobsRunResult?.errors || [])"><div x-text="err"></div></template>
             </div>
@@ -1249,7 +1272,10 @@
                 <input type="checkbox" x-model="jobsSettings.enabled" class="rounded border-slate-700">
                 <span class="text-slate-200 font-semibold text-base">Enable Job Monitor</span>
               </label>
-              <button @click="runJobsNow()" :disabled="jobsStatus?.running" class="btn-primary px-4 py-1.5 text-sm">Run now</button>
+              <div class="flex gap-3 items-center">
+                <button x-show="jobsStatus?.stale_scores > 0" @click="rescoreJobs()" class="btn-primary px-4 py-1.5 text-sm bg-orange-600 hover:bg-orange-500" x-text="`Rescore stale (${jobsStatus?.stale_scores})`"></button>
+                <button @click="runJobsNow()" :disabled="jobsStatus?.running" class="btn-primary px-4 py-1.5 text-sm">Run now</button>
+              </div>
             </div>
             
             <div class="grid gap-5">
@@ -1261,7 +1287,7 @@
               
               <div>
                 <label class="block text-sm text-slate-300 mb-1.5 font-medium">Score Threshold</label>
-                <input type="number" x-model="jobsSettings.score_threshold" class="input-base w-full px-3 py-2 text-sm">
+                <input type="number" x-model.number="jobsSettings.score_threshold" class="input-base w-full px-3 py-2 text-sm">
                 <p class="text-xs text-slate-500 mt-1">Jobs scoring above this will trigger a notification (0-100).</p>
               </div>
 
@@ -1782,11 +1808,19 @@ function helixApp() {
           polls++;
           setTimeout(poll, 3000);
         } else {
-          this.jobsRunResult = this.jobsStatus.last_run_summary || null;
+          this.jobsRunResult = this.jobsStatus.last_run || null;
           await this.loadJobs();
         }
       };
       setTimeout(poll, 3000);
+    },
+    async rescoreJobs() {
+      const r = await this.api('/api/jobs/rescore', {method:'POST'});
+      if (r.ok) {
+        await this.loadJobsStatus();
+      } else {
+        this.jobsError.settings = (await r.json()).detail || 'Could not rescore';
+      }
     },
     async setJobState(id, state) { 
       const r = await this.api(`/api/jobs/${id}/state`, {method:'PATCH', body:JSON.stringify({state})}); 
@@ -1867,7 +1901,7 @@ function helixApp() {
         const r = await this.api('/api/jobs/settings', {method: 'PUT', body: JSON.stringify(payload)});
         if (!r.ok) throw new Error((await r.json()).detail || 'Failed to save settings');
         const data = await r.json();
-        this.jobsSettings = data; // Includes next_run
+        Object.assign(this.jobsSettings, data); // Includes next_run
         await this.loadJobsStatus();
       } catch (e) { this.jobsError.settings = e.message; }
       finally { this.jobsLoading.settings = false; }

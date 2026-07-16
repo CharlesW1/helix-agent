@@ -606,12 +606,22 @@ async def list_jobs(company: int | None = None, min_score: int | None = None,
 @app.get("/api/jobs/status", dependencies=[Depends(require_auth)])
 async def jobs_status():
     _jobs_ready()
-    from core.jobs.matcher import SAFE_BACKENDS, _BACKENDS
+    from core.jobs.matcher import SAFE_BACKENDS, _BACKENDS, PROMPT_VERSION, get_resume_hash
     cfg = get_config()
     scheduled = _scheduler.get_job("job_monitor") if _scheduler else None
+    
+    current_hash = get_resume_hash(cfg.jobs.resume_path)
+    stale_scores = 0
+    if current_hash:
+        stale_scores = await _job_store.count_stale_scores(current_hash, PROMPT_VERSION)
+    
+    recent_runs = await _job_store.get_recent_runs(10)
+    last_run = recent_runs[0] if recent_runs else None
+
     return {"enabled": cfg.jobs.enabled, "schedule": cfg.jobs.schedule,
             "next_run": scheduled.next_run_time.isoformat() if scheduled and scheduled.next_run_time else None,
-            "last_run": _job_service.last_run, "running": _job_service.running,
+            "last_run": last_run, "running": _job_service.running,
+            "recent_runs": recent_runs, "stale_scores": stale_scores,
             "companies": await _job_store.list_companies(),
             "unscored": len(await _job_store.unscored_jobs(10000)),
             "safe_backends": sorted(SAFE_BACKENDS),
@@ -632,17 +642,40 @@ async def put_jobs_settings(body: dict):
     from apscheduler.triggers.cron import CronTrigger
     from core.jobs.matcher import SAFE_BACKENDS
     cfg = get_config()
+    
+    # Merge payload
     schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
+    enabled = bool(body.get("enabled", cfg.jobs.enabled))
+    score_threshold = int(body.get("score_threshold", cfg.jobs.score_threshold))
+    max_scored_per_run = int(body.get("max_scored_per_run", cfg.jobs.max_scored_per_run))
+    scorer_backend = str(body.get("scorer_backend", cfg.jobs.scorer_backend)).strip()
+    scorer_model = str(body.get("scorer_model", cfg.jobs.scorer_model)).strip()
+    resume_path = str(body.get("resume_path", cfg.jobs.resume_path)).strip()
+
+    # Validate
     try:
         trigger = CronTrigger.from_crontab(schedule, timezone=cfg.timezone)
     except Exception as exc:
         raise HTTPException(422, f"Invalid cron expression: {exc}")
-    if "scorer_backend" in body and body["scorer_backend"] not in SAFE_BACKENDS:
+    
+    if not (0 <= score_threshold <= 100):
+        raise HTTPException(422, "score_threshold must be between 0 and 100")
+    if not (1 <= max_scored_per_run <= 500):
+        raise HTTPException(422, "max_scored_per_run must be between 1 and 500")
+    if scorer_backend not in SAFE_BACKENDS:
         raise HTTPException(422, f"scorer_backend must be one of {sorted(SAFE_BACKENDS)}")
-    for field in ("enabled", "score_threshold", "scorer_backend", "scorer_model", "max_scored_per_run", "resume_path"):
-        if field in body:
-            setattr(cfg.jobs, field, body[field])
+    if not scorer_model:
+        raise HTTPException(422, "scorer_model cannot be empty")
+    if not resume_path:
+        raise HTTPException(422, "resume_path cannot be empty")
+
     cfg.jobs.schedule = schedule
+    cfg.jobs.enabled = enabled
+    cfg.jobs.score_threshold = score_threshold
+    cfg.jobs.max_scored_per_run = max_scored_per_run
+    cfg.jobs.scorer_backend = scorer_backend
+    cfg.jobs.scorer_model = scorer_model
+    cfg.jobs.resume_path = resume_path
     save_config(cfg)
     if _scheduler:
         if _scheduler.get_job("job_monitor"):
@@ -697,8 +730,9 @@ async def delete_job_company(company_id: int):
 @app.post("/api/jobs/run", dependencies=[Depends(require_auth)])
 async def run_jobs_now():
     _jobs_ready()
-    if _job_service.running: raise HTTPException(409, "run already in progress")
-    asyncio.create_task(_job_service.run()); return {"started": True}
+    if not _job_service.start("manual"):
+        raise HTTPException(409, "run already in progress")
+    return {"started": True}
 
 
 @app.get("/api/jobs/{job_id:int}", dependencies=[Depends(require_auth)])
@@ -714,6 +748,22 @@ async def set_job_state(job_id: int, body: dict):
     if state not in {"new", "interested", "dismissed", "applied"}: raise HTTPException(422, "Invalid state")
     if not await _job_store.get_job(job_id): raise HTTPException(404, "Job not found")
     await _job_store.set_user_state(job_id, state); return {"status": "ok"}
+
+
+@app.post("/api/jobs/rescore", dependencies=[Depends(require_auth)])
+async def rescore_stale_jobs():
+    _jobs_ready()
+    from core.jobs.matcher import PROMPT_VERSION, get_resume_hash
+    cfg = get_config()
+    current_hash = get_resume_hash(cfg.jobs.resume_path)
+    if not current_hash:
+        raise HTTPException(422, "Resume not found")
+    
+    reset_count = await _job_store.reset_stale_scores(current_hash, PROMPT_VERSION)
+    if reset_count > 0 and not _job_service.running:
+        _job_service.start("manual")
+    
+    return {"reset_count": reset_count}
 
 
 # ─── Snapshot API ────────────────────────────────────────────────────────────

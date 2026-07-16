@@ -240,7 +240,7 @@ async def main():
                 job_service.run,
                 CronTrigger.from_crontab(cfg.jobs.schedule, timezone=cfg.timezone),
                 id="job_monitor", max_instances=1, coalesce=True,
-                misfire_grace_time=3600, replace_existing=True,
+                misfire_grace_time=20*3600, replace_existing=True,
             )
             logger.info(f"Scheduled job monitor: {cfg.jobs.schedule} ({cfg.timezone})")
         except Exception as e:
@@ -248,6 +248,25 @@ async def main():
 
     scheduler.start()
     logger.info(f"Scheduler started ({len(cfg.crons)} user cron(s) + heartbeat)")
+    
+    if cfg.jobs.enabled:
+        try:
+            from datetime import timezone
+            recent_runs = await job_store.get_recent_runs(20)
+            now_ts = datetime.now(timezone.utc).timestamp()
+            last_good_ts = 0
+            for r in recent_runs:
+                if r["status"] in ("success", "partial"):
+                    last_good_ts = max(last_good_ts, datetime.fromisoformat(r["started_at"]).timestamp())
+            last_attempt_ts = 0
+            if recent_runs:
+                last_attempt_ts = datetime.fromisoformat(recent_runs[0]["started_at"]).timestamp()
+            
+            if now_ts - last_good_ts > 25 * 3600 and now_ts - last_attempt_ts > 2 * 3600:
+                logger.info("Starting catch-up job monitor run")
+                job_service.start("catchup")
+        except Exception as e:
+            logger.warning(f"Failed to start catch-up run: {e}")
 
     logger.info("Helix fully started.")
     logger.info(f"  Admin UI: http://{cfg.web.host}:{cfg.web.admin_port}")

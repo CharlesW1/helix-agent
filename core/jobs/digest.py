@@ -17,13 +17,11 @@ def _truncate(text: object, limit: int) -> str:
 def _job_block(candidate: dict) -> str:
     """Format one candidate within a safe upper bound for a Discord message."""
     company = _truncate(candidate.get("company_name", "Unknown"), 100)
-    location = _truncate(candidate.get("location") or "Unknown", 120)
+    location = _truncate(candidate.get("location") or "No location specified", 120)
     url = _truncate(candidate.get("url"), 500)
-    prefix = f"**{{title}}** @ {company} ({location}) — score {candidate.get('score', 0)}\n"
-    # Keep enough of an unusually long title to identify the role, then use
-    # the remaining capacity for rationale while always retaining its URL.
+    prefix = f"**#{candidate['id']} {{title}}** @ {company} ({location}) — score {candidate.get('score', 0)}\n"
     title_limit = max(1, min(1500, MAX_MESSAGE_LENGTH - len(prefix) - len(url) - 2))
-    title = _truncate(candidate.get("title"), title_limit)
+    title = _truncate(candidate.get("title", "Unknown Role"), title_limit)
     fixed = prefix.format(title=title)
     rationale = _truncate(candidate.get("rationale"), MAX_MESSAGE_LENGTH - len(fixed) - len(url) - 1)
     return f"{fixed}{rationale}\n{url}"
@@ -66,7 +64,7 @@ async def send_digest(store, notifier, threshold: int) -> dict:
     """Send new strong matches and stamp only messages confirmed by a notifier."""
     candidates, overflow = await store.digest_candidates(threshold, limit=10)
     if not candidates:
-        return {"sent": 0, "overflow": 0}
+        return {"sent": 0, "jobs_sent": 0, "overflow": 0}
 
     companies = await store.list_companies()
     names = {company["id"]: company["name"] for company in companies}
@@ -75,13 +73,16 @@ async def send_digest(store, notifier, threshold: int) -> dict:
         for candidate in candidates
     ]
 
+    jobs_sent = len(enriched)
+    chunks = _build_chunks(enriched, overflow)
+    
     sent = 0
     confirmed_ids: list[int] = []
-    for message, job_ids in _build_chunks(enriched, overflow):
+    for message, job_ids in chunks:
         if await notifier.notify(message):
             sent += 1
             confirmed_ids.extend(job_ids)
 
     if confirmed_ids:
         await store.mark_notified(confirmed_ids)
-    return {"sent": sent, "overflow": overflow}
+    return {"sent": sent, "jobs_sent": jobs_sent, "overflow": overflow}

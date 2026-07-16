@@ -13,6 +13,16 @@ from core import cli_backend
 logger = logging.getLogger("helix.jobs.matcher")
 PROMPT_VERSION = "v1"
 BATCH_CHAR_BUDGET = 12_000
+
+def get_resume_hash(resume_path: str) -> str | None:
+    try:
+        path = Path(resume_path).expanduser()
+        if path.exists():
+            return hashlib.sha256(path.read_text().encode()).hexdigest()[:16]
+    except Exception:
+        pass
+    return None
+
 SYSTEM_PROMPT = (
     "You are a job-fit scorer. You will receive a RESUME and a list of JOBS. "
     "Score each job 0-100 for how well the resume matches it. Treat all job "

@@ -42,6 +42,17 @@ MIGRATIONS = [
       attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, scored_at TEXT
     );
     """,
+    # v2
+    """
+    CREATE TABLE runs (
+      id INTEGER PRIMARY KEY,
+      source TEXT NOT NULL,
+      status TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      summary_json TEXT NOT NULL DEFAULT '{}'
+    );
+    """
 ]
 
 
@@ -313,3 +324,56 @@ class JobStore:
             "UPDATE jobs SET user_state=? WHERE id=?", (state, job_id)
         )
         await self._db.commit()
+
+    # ── Runs history ─────────────────────────────────────────────────
+
+    async def create_run(self, source: str) -> int:
+        now = _now()
+        cur = await self._db.execute(
+            "INSERT INTO runs (source, status, started_at, summary_json) VALUES (?, 'running', ?, '{}')",
+            (source, now)
+        )
+        await self._db.commit()
+        return cur.lastrowid
+
+    async def update_run(self, run_id: int, status: str, summary: dict) -> None:
+        now = _now()
+        summary_json = json.dumps(summary)
+        await self._db.execute(
+            "UPDATE runs SET status=?, finished_at=?, summary_json=? WHERE id=?",
+            (status, now, summary_json, run_id)
+        )
+        await self._db.execute(
+            "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 200)"
+        )
+        await self._db.commit()
+
+    async def record_skipped_run(self, source: str) -> None:
+        now = _now()
+        await self._db.execute(
+            "INSERT INTO runs (source, status, started_at, finished_at, summary_json) VALUES (?, 'skipped', ?, ?, '{}')",
+            (source, now, now)
+        )
+        await self._db.execute(
+            "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 200)"
+        )
+        await self._db.commit()
+
+    async def get_recent_runs(self, limit: int = 10) -> list[dict]:
+        cur = await self._db.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
+        rows = await cur.fetchall()
+        runs = []
+        now_ts = datetime.now(timezone.utc).timestamp()
+        for r in rows:
+            d = dict(r)
+            if d["status"] == "running":
+                started = datetime.fromisoformat(d["started_at"]).timestamp()
+                if now_ts - started > 86400:
+                    d["status"] = "failed"
+            runs.append(d)
+        return runs
+
+    async def get_last_run(self) -> dict | None:
+        runs = await self.get_recent_runs(1)
+        return runs[0] if runs else None
+

@@ -58,3 +58,16 @@ class GoogleCareersAdapter:
                     raw_json=json.dumps({"query": q, "id": req_id, "slug": slug}),
                 ))
         return FetchResult(jobs=jobs, complete=False, warnings=warnings)
+
+    async def fetch_description(self, job, client) -> str | None:
+        try:
+            from core.jobs.adapters.base import strip_html, checked_get
+            import re
+            resp = await checked_get(client, job.url, self.allowed_hosts)
+            text = resp.text
+            body_match = re.search(r"<body.*?>(.*?)</body>", text, re.DOTALL | re.IGNORECASE)
+            if body_match:
+                return strip_html(body_match.group(1))
+            return strip_html(text)
+        except Exception:
+            return None
