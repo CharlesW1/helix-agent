@@ -381,9 +381,35 @@ class JobStore:
 
     # ── Stale scores / enrichment ────────────────────────────────────
 
-    async def update_job_description(self, job_id: int, description: str) -> None:
+    async def jobs_needing_enrichment(self, max_description_chars: int, limit: int) -> list[dict]:
+        """Open jobs whose stored description looks like a placeholder.
+        Oldest last_seen first so long-gone jobs aren't starved by
+        persistently short live postings (Codex review, 2026-07-16)."""
+        cur = await self._db.execute(
+            "SELECT * FROM jobs WHERE closed_at IS NULL "
+            "AND LENGTH(COALESCE(description, '')) < ? "
+            "ORDER BY last_seen_at ASC, id ASC LIMIT ?",
+            (max_description_chars, limit),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def update_job_details(self, job_id: int, details: dict) -> None:
+        fields = {k: v for k, v in details.items()
+                  if k in ("title", "location", "description") and v}
+        if not fields:
+            return
+        set_clause = ", ".join(f"{k}=?" for k in fields)
         await self._db.execute(
-            "UPDATE jobs SET description=? WHERE id=?", (description, job_id)
+            f"UPDATE jobs SET {set_clause} WHERE id=?",
+            (*fields.values(), job_id),
+        )
+        await self._db.commit()
+
+    async def close_job(self, job_id: int) -> None:
+        await self._db.execute(
+            "UPDATE jobs SET closed_at=? WHERE id=? AND closed_at IS NULL",
+            (_now(), job_id),
         )
         await self._db.commit()
 

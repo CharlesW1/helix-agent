@@ -189,33 +189,44 @@ class JobMonitorService:
         return summary
 
     async def _enrich_descriptions(self, client, companies, summary) -> None:
-        """Fetch real description text for adapters that support it (bounded)."""
+        """Detail-fetch open jobs with placeholder descriptions (bounded).
+        Live postings get real title/location/description; postings the
+        source explicitly reports as gone get closed — this is the only
+        closure path for incomplete (first-page-only) sources."""
         capable = {}
         for company in companies:
             try:
                 adapter = get_adapter(company["adapter"])
             except Exception:
                 continue  # unknown adapter already recorded by the fetch loop
-            if hasattr(adapter, "fetch_description"):
+            if hasattr(adapter, "fetch_details"):
                 capable[company["id"]] = adapter
         if not capable:
             return
         from core.jobs.models import Job
         budget = ENRICH_MAX_PER_RUN
-        for job_dict in await self.store.unscored_jobs(100):
+        for job_dict in await self.store.jobs_needing_enrichment(
+                ENRICH_MIN_DESCRIPTION_CHARS, 100):
             if budget <= 0:
                 break
             adapter = capable.get(job_dict["company_id"])
             if adapter is None:
                 continue
-            if len(job_dict.get("description") or "") >= ENRICH_MIN_DESCRIPTION_CHARS:
-                continue
             budget -= 1
             try:
                 job = Job(**{k: v for k, v in job_dict.items() if k in Job.__annotations__})
-                text = await adapter.fetch_description(job, client)
-                if text:
-                    await self.store.update_job_description(job_dict["id"], text)
+                details = await adapter.fetch_details(job, client)
+                if not details:
+                    continue
+                if details.get("closed"):
+                    await self.store.close_job(job_dict["id"])
+                    summary["closed"] = summary.get("closed", 0) + 1
+                    logger.info(
+                        f"Closed job #{job_dict['id']} ({job_dict['title'][:60]}) — "
+                        "source reports the posting no longer exists"
+                    )
+                else:
+                    await self.store.update_job_details(job_dict["id"], details)
             except Exception as exc:
                 message = f"Enrichment failed for job #{job_dict['id']}: {exc}"
                 summary["warnings"].append(message)

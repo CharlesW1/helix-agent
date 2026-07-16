@@ -938,71 +938,112 @@ async def test_digest_jobs_sent_matches_confirmed(store):
     res2 = await send_digest(store, RejectNotifier(), threshold=70)
     assert res2["jobs_sent"] == 0
 
-# --- area 7: Enrichment ---
+# --- area 7: Enrichment (detail fetch: update or close) ---
 @pytest.mark.asyncio
-async def test_enrich_descriptions(store, monkeypatch):
+async def test_enrich_details_updates_and_closes(store, monkeypatch):
     await store.upsert_company("C", "greenhouse", {"slug": "c"})
-    
+
     jobs = [make_job(1, f"short{i}", description="short") for i in range(11)]
     jobs.append(make_job(1, "long", description="x" * 250))
     await store.sync_jobs(1, FetchResult(jobs, True, []))
-    
+    # A SCORED placeholder job must still be reachable (zombie detection)
+    scored_zombie = next(j for j in await store.list_jobs() if j["external_id"] == "short0")
+    await store.save_score(scored_zombie["id"], 45, "t", "", "m", "v1", "h")
+
     fetch_calls = []
-    class EnrichingAdapter:
-        async def fetch_description(self, job, client):
+    class DetailAdapter:
+        async def fetch_details(self, job, client):
             fetch_calls.append(job.external_id)
+            if job.external_id == "short0":
+                return {"closed": True}
             if job.external_id == "short8":
                 raise RuntimeError("fetch err")
             if job.external_id == "short9":
                 return None
-            return f"enriched_{job.external_id}"
-            
-    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: EnrichingAdapter())
-    
+            return {"description": f"enriched_{job.external_id}",
+                    "location": "Sunnyvale, CA, USA", "title": f"T {job.external_id}"}
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: DetailAdapter())
     service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
     summary = {"warnings": []}
-    
     await service._enrich_descriptions(AsyncMock(), [{"id": 1, "adapter": "greenhouse"}], summary)
-    
-    assert "long" not in fetch_calls
-    assert len(fetch_calls) == 10
-    
-    all_jobs = await store.list_jobs()
-    for j in all_jobs:
-        if j["external_id"] in fetch_calls:
-            if j["external_id"] == "short8":
-                assert j["description"] == "short"
-                assert any("Enrichment failed" in w for w in summary["warnings"])
-            elif j["external_id"] == "short9":
-                assert j["description"] == "short"
-            else:
-                assert j["description"] == f"enriched_{j['external_id']}"
-        else:
-            assert "enriched" not in j["description"]
 
-# --- area 9: google.py fetch_description ---
+    assert "long" not in fetch_calls          # real descriptions skipped
+    assert len(fetch_calls) == 10             # cap respected
+    assert summary["closed"] == 1
+    assert any("Enrichment failed" in w for w in summary["warnings"])
+
+    all_jobs = await store.list_jobs(include_closed=True)
+    by_ext = {j["external_id"]: j for j in all_jobs}
+    assert by_ext["short0"]["closed_at"] is not None      # closed despite score
+    assert by_ext["short8"]["description"] == "short"     # raise → untouched
+    assert by_ext["short9"]["description"] == "short"     # None → untouched
+    enriched = [j for j in all_jobs if j["description"].startswith("enriched_")]
+    assert enriched and all(j["location"] == "Sunnyvale, CA, USA" for j in enriched)
+    # Closed job is excluded from scoring and digest selection
+    assert by_ext["short0"]["id"] not in [j["id"] for j in await store.unscored_jobs(100)]
+    cands, _ = await store.digest_candidates(0, 50)
+    assert by_ext["short0"]["id"] not in [c["id"] for c in cands]
+
+
 @pytest.mark.asyncio
-async def test_google_fetch_description():
+async def test_jobs_needing_enrichment_oldest_first(store):
+    cid = await store.upsert_company("C", "greenhouse", {"slug": "c"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "old", description="short")], True, []))
+    await store._db.execute("UPDATE jobs SET last_seen_at='2020-01-01' WHERE external_id='old'")
+    await store.sync_jobs(cid, FetchResult(
+        [make_job(cid, "old", description="short"), make_job(cid, "new", description="short")], True, []))
+    await store._db.execute("UPDATE jobs SET last_seen_at='2020-01-01' WHERE external_id='old'")
+    await store._db.commit()
+    rows = await store.jobs_needing_enrichment(200, 10)
+    assert [r["external_id"] for r in rows][0] == "old"   # zombies not starved
+
+
+# --- area 9: google.py fetch_details ---
+@pytest.mark.asyncio
+async def test_google_fetch_details_live_row():
     from core.jobs.adapters.custom.google import GoogleCareersAdapter
     ad = GoogleCareersAdapter()
-    html_text = (FIXTURES / "google_detail.html").read_text()
-    
+    html_text = (FIXTURES / "google_detail_live.html").read_text()
+    job = make_job(1, "101332260833108678", url="https://www.google.com/job/x")
+    details = await ad.fetch_details(job, FakeClient(html_text))
+    assert details["location"] == "Sunnyvale, CA, USA"
+    assert details["title"].startswith("Staff Software Engineer")
+    assert "closed" not in details and "<" not in details["description"]
+
+
+@pytest.mark.asyncio
+async def test_google_fetch_details_closed_and_mismatch():
+    from core.jobs.adapters.custom.google import GoogleCareersAdapter
+    ad = GoogleCareersAdapter()
+    job = make_job(1, "103498301961052870", url="https://www.google.com/job/x")
+    closed_html = (FIXTURES / "google_detail_closed.html").read_text()
+    assert await ad.fetch_details(job, FakeClient(closed_html)) == {"closed": True}
+    # A live row for a DIFFERENT requisition must never close or update
+    live_html = (FIXTURES / "google_detail_live.html").read_text()
+    details = await ad.fetch_details(job, FakeClient(live_html))
+    assert details is None or "closed" not in details
+
+
+@pytest.mark.asyncio
+async def test_google_fetch_details_blobless_fallback_and_errors():
+    from core.jobs.adapters.custom.google import GoogleCareersAdapter
+    ad = GoogleCareersAdapter()
     job = make_job(1, "123", url="https://www.google.com/job/123")
-    res = await ad.fetch_description(job, FakeClient(html_text))
-    # Content is sliced at the qualifications heading (title comes from the
-    # job row, not the description) and carries no HTML.
-    assert res.startswith("Minimum qualifications")
-    assert "<" not in res
-    
-    # Nav/boilerplate before the qualifications heading is sliced off.
-    noisy = html_text.replace("<h1>", "<nav>Jobs Home Sign in</nav><h1>")
-    res_sliced = await ad.fetch_description(job, FakeClient(noisy))
-    assert res_sliced.startswith("Minimum qualifications")
+    # No ds:0 blob → body-text fallback sliced at the qualifications heading
+    html_text = (FIXTURES / "google_detail.html").read_text()
+    details = await ad.fetch_details(job, FakeClient(html_text))
+    assert details["description"].startswith("Minimum qualifications")
+    assert "closed" not in details
+    # Malformed blob → fallback, never closure
+    broken = html_text.replace("<body>", "<body><script>AF_initDataCallback({key: 'ds:0', data:[[broken}, sideChannel: {}});</script>")
+    details2 = await ad.fetch_details(job, FakeClient(broken))
+    assert details2 is None or "closed" not in details2
 
     class RaisingClient:
         async def get(self, url, **kw):
             raise RuntimeError("network")
 
-    # Failures propagate so the service records a per-job warning.
+    # Network failures propagate so the service records a per-job warning.
     with pytest.raises(RuntimeError, match="network"):
-        await ad.fetch_description(job, RaisingClient())
+        await ad.fetch_details(job, RaisingClient())
