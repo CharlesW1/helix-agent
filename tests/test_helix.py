@@ -708,6 +708,74 @@ class TestSlashCommands:
         assert any("Unknown" in r or "unknown" in r for r in responses)
 
 
+    @pytest.mark.anyio
+    async def test_jobs_command_owner_gate(self, tmp_path):
+        responses = []
+        async def send(text): responses.append(text)
+        cfg = _make_temp_config(tmp_path)
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            from channels.slash_commands import handle_slash
+            handled = await handle_slash(
+                "/jobs", "discord", "user1",
+                self._make_session_manager(), self._make_agent_loop(), send,
+                can_manage_session=False
+            )
+        assert handled is True
+        assert any("owner-only" in r for r in responses)
+
+    @pytest.mark.anyio
+    async def test_jobs_command_summary(self, tmp_path):
+        responses = []
+        async def send(text): responses.append(text)
+        cfg = _make_temp_config(tmp_path)
+        
+        job_store = MagicMock()
+        job_store.get_last_run = AsyncMock(return_value={"status": "success", "source": "test", "summary_json": '{"new_jobs": 5}'})
+        job_store.unscored_jobs = AsyncMock(return_value=[])
+        job_store.list_jobs = AsyncMock(return_value=[])
+        job_store.list_companies = AsyncMock(return_value=[])
+
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            from channels.slash_commands import handle_slash, set_job_store
+            set_job_store(job_store)
+            handled = await handle_slash(
+                "/jobs", "discord", "user1",
+                self._make_session_manager(), self._make_agent_loop(), send,
+                can_manage_session=True
+            )
+            set_job_store(None)
+
+        assert handled is True
+        combined = "\n".join(responses)
+        assert "Job Monitor" in combined
+        assert "success" in combined
+        assert "5` new" in combined
+
+    @pytest.mark.anyio
+    async def test_jobs_command_action(self, tmp_path):
+        responses = []
+        async def send(text): responses.append(text)
+        cfg = _make_temp_config(tmp_path)
+        
+        job_store = MagicMock()
+        job_store.get_job = AsyncMock(return_value={"id": 1, "title": "SWE"})
+        job_store.set_user_state = AsyncMock()
+
+        with patch("channels.slash_commands.get_config", return_value=cfg):
+            from channels.slash_commands import handle_slash, set_job_store
+            set_job_store(job_store)
+            handled = await handle_slash(
+                "/jobs dismiss 1", "discord", "user1",
+                self._make_session_manager(), self._make_agent_loop(), send,
+                can_manage_session=True
+            )
+            set_job_store(None)
+
+        assert handled is True
+        assert job_store.set_user_state.call_count == 1
+        assert any("marked as dismiss" in r for r in responses)
+
+
 # ---------------------------------------------------------------------------
 # Integration tests — snapshot route via TestClient
 # ---------------------------------------------------------------------------

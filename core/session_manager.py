@@ -294,6 +294,22 @@ class SessionManager:
             await self._db.commit()
             return context
 
+    async def append_pending_context(self, session_id: str, text: str) -> None:
+        """Append text to the pending_context block."""
+        async with self._lock:
+            async with self._db.execute(
+                "SELECT pending_context FROM sessions WHERE session_id=?",
+                (session_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            existing = row["pending_context"] if row and row["pending_context"] else ""
+            new_context = existing + ("\n\n" if existing else "") + text
+            await self._db.execute(
+                "UPDATE sessions SET pending_context=? WHERE session_id=?",
+                (new_context, session_id),
+            )
+            await self._db.commit()
+
     async def compact_session(self, session_id: str, summary: str) -> None:
         """Store compaction summary as pending_context, clear claude_session_id, mark compacted."""
         context_block = (

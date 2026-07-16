@@ -27,10 +27,11 @@ def _now() -> str:
 class JobMonitorService:
     """Coordinates a complete monitor run without overlapping executions."""
 
-    def __init__(self, store, cfg_getter, notifier):
+    def __init__(self, store, cfg_getter, notifier, context_note=None):
         self.store = store
         self._cfg_getter = cfg_getter
         self._notifier = notifier
+        self._context_note = context_note
         self._lock = asyncio.Lock()
         self.last_run: dict | None = None
         self._task: asyncio.Task | None = None
@@ -145,6 +146,13 @@ class JobMonitorService:
                 message = f"Digest delivery failed for {sent_result['failed_chunks']} message(s)"
                 summary["errors"].append(message)
                 logger.warning(message)
+            elif sent_result["jobs_sent"] > 0 and self._context_note:
+                dt_iso = datetime.now(timezone.utc).isoformat()
+                lines = [f"[job monitor] digest sent {dt_iso}:"]
+                for c in sent_result["confirmed_candidates"]:
+                    lines.append(f"#{c['id']} {c.get('title', 'Unknown')} @ {c.get('company_name', 'Unknown')} ({c.get('score', 0)})")
+                lines.append("— user replies may reference these #ids; jobs DB: ~/.helix/jobs.db")
+                await self._context_note("\n".join(lines))
         except Exception as exc:
             message = f"Digest failed: {exc}"
             summary["errors"].append(message)
@@ -220,6 +228,12 @@ class JobMonitorService:
             errors_text = "\n".join(summary["errors"])[:500] or "(no error detail)"
             if not await self._notifier.notify(f"⚠️ Job monitor run {status}:\n{errors_text}"):
                 logger.warning("Failed to deliver job-monitor failure alert")
+            if self._context_note:
+                first_err = (summary["errors"][0] if summary["errors"] else "unknown error")
+                if len(first_err) > 100: first_err = first_err[:99] + "…"
+                await self._context_note(f"[job monitor] run {status}: {first_err}")
         elif status == "success" and prev_status in ("partial", "failed"):
             if not await self._notifier.notify("✅ Job monitor recovered — latest run succeeded."):
                 logger.warning("Failed to deliver job-monitor recovery alert")
+            if self._context_note:
+                await self._context_note(f"[job monitor] run {status}: recovered")

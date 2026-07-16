@@ -19,15 +19,20 @@ HARNESS_COMMANDS = {
     "/new", "/reset", "/stop", "/model", "/status", "/help",
     "/clear", "/session", "/tasks", "/compact",
     "/memory", "/heartbeat", "/agent",
-    "/queue",
+    "/queue", "/jobs",
 }
 
 # Module-level reference to the queue manager — set by main.py after startup
 _queue_manager = None
+_job_store = None
 
 def set_queue_manager(qm) -> None:
     global _queue_manager
     _queue_manager = qm
+
+def set_job_store(js) -> None:
+    global _job_store
+    _job_store = js
 
 # Agent-handled: injected with special framing
 AGENT_COMMANDS = {
@@ -140,6 +145,7 @@ async def handle_slash(
             "`/tasks` — Show task queue status\n"
             "`/tasks clear` — Remove completed/errored tasks\n"
             "`/tasks cancel <id>` — Cancel a pending task\n"
+            "`/jobs [dismiss|interested|applied <id>]` — View/manage job monitor matches\n"
         )
         return True
 
@@ -385,6 +391,93 @@ async def handle_slash(
                 lines.append(f"   ↳ ❌ {t['error'][:80]}")
 
         lines.append("\nUse `/tasks clear` to remove finished tasks.")
+        await send_fn("\n".join(lines))
+        return True
+
+    # ── /jobs ──────────────────────────────────────────────────────────────
+    if cmd == "/jobs":
+        if not can_manage_session:
+            await send_fn("⛔ The /jobs command is owner-only.")
+            return True
+        if not _job_store:
+            await send_fn("job monitor is not enabled")
+            return True
+
+        parts = args.split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        if sub in ("dismiss", "interested", "applied"):
+            if len(parts) < 2:
+                await send_fn(f"Usage: `/jobs {sub} <id>`")
+                return True
+            try:
+                job_id = int(parts[1])
+            except ValueError:
+                await send_fn("Invalid job ID.")
+                return True
+
+            job = await _job_store.get_job(job_id)
+            if not job:
+                await send_fn(f"job #{job_id} not found")
+                return True
+            await _job_store.set_user_state(job_id, sub)
+            await send_fn(f"✅ Job #{job_id} ({job['title']}) marked as {sub}.")
+            return True
+
+        # summary
+        run = await _job_store.get_last_run()
+        if not run:
+            await send_fn("No job monitor runs recorded.")
+            return True
+
+        status = run.get("status", "unknown")
+        fin = run.get("finished_at")
+        import datetime, zoneinfo
+        tz = zoneinfo.ZoneInfo(cfg.timezone)
+        if fin:
+            dt = datetime.datetime.fromisoformat(fin).astimezone(tz)
+            fin_str = dt.strftime(f"%Y-%m-%d %H:%M {cfg.timezone}")
+        else:
+            fin_str = "running"
+
+        summ = {}
+        try:
+            import json
+            summ = json.loads(run.get("summary_json", "{}"))
+        except:
+            pass
+
+        f = summ.get("fetched", 0)
+        n = summ.get("new_jobs", 0)
+        s = summ.get("scored", 0)
+        m = summ.get("matched_jobs", 0)
+        source = run.get("source", "unknown")
+
+        unscored = await _job_store.unscored_jobs(100)
+        u_count = len(unscored)
+        if u_count == 100: u_count = "100+"
+
+        lines = [
+            "**Job Monitor**",
+            f"Last run: `{status}` ({fin_str}) — source: `{source}`",
+            f"Run stats: `{f}` fetched, `{n}` new, `{s}` scored, `{m}` matched",
+            f"Unscored queue: `{u_count}`",
+            "",
+            "**Recent Top Matches**"
+        ]
+
+        jobs_new = await _job_store.list_jobs(include_closed=False, user_state="new", min_score=cfg.jobs.score_threshold, limit=5)
+        jobs_int = await _job_store.list_jobs(include_closed=False, user_state="interested", min_score=cfg.jobs.score_threshold, limit=5)
+        top_matches = sorted(jobs_new + jobs_int, key=lambda x: x["first_seen_at"], reverse=True)[:5]
+
+        if not top_matches:
+            lines.append("No recent high-scoring matches.")
+        else:
+            companies = await _job_store.list_companies()
+            c_map = {c["id"]: c["name"] for c in companies}
+            for j in top_matches:
+                cname = c_map.get(j["company_id"], "Unknown")
+                lines.append(f"`#{j['id']}` {j['title']} @ {cname} — score `{j['score']}` [{j['user_state']}]")
+
         await send_fn("\n".join(lines))
         return True
 

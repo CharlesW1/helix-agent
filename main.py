@@ -139,13 +139,28 @@ async def main():
 
     # ── Task queue ──────────────────────────────────────────────────────────
     from core.queue_manager import QueueManager
-    from channels.slash_commands import set_queue_manager
+    from channels.slash_commands import set_queue_manager, set_job_store
     queue_manager = QueueManager()
     queue_manager.set_agent_loop(agent_loop)
     queue_manager.set_notification_service(notification_svc)
     await queue_manager.start()
     set_queue_manager(queue_manager)
     logger.info("Task queue started")
+    set_job_store(job_store)
+
+    async def _jobs_context_note(note: str) -> None:
+        if not cfg.notifications.discord_user_id:
+            return
+        try:
+            session = await session_manager.get_or_create(
+                channel="discord_dm",
+                peer=str(cfg.notifications.discord_user_id)
+            )
+            await session_manager.append_pending_context(session["session_id"], note)
+        except Exception as e:
+            logger.warning(f"Failed to append jobs context note: {e}")
+
+    job_service._context_note = _jobs_context_note
 
     # ── Web Admin UI ────────────────────────────────────────────────────────
     from web.app import app as fastapi_app, init_web, init_jobs_web, _execute_cron

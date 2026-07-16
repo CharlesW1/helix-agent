@@ -26,6 +26,20 @@ List tools the agent should know about:
 - node v20 — managed via nvm
 ```
 
+## Job monitor
+
+The agent fetches job postings and stores them in a local SQLite database: `~/.helix/jobs.db`.
+Tables include: `jobs`, `scores`, `companies`, `runs`.
+Digests are sent to the owner, referencing candidates by `#id`.
+
+Example read-only queries:
+```bash
+sqlite3 ~/.helix/jobs.db "SELECT * FROM jobs WHERE id=123"
+sqlite3 ~/.helix/jobs.db "SELECT id, title FROM jobs WHERE user_state='new' LIMIT 5"
+```
+
+**Important**: State changes (like dismissing a job) should go through the `/jobs dismiss <id>` Discord command (or `PATCH /api/jobs/<id>/state`), not ad-hoc `UPDATE`s to the database.
+
 ## Notes
 
 Add anything else the agent should know about your specific setup:

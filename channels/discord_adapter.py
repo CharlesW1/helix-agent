@@ -640,3 +640,23 @@ class DiscordAdapter(ChannelAdapter):
             await _simple(interaction, f"/tasks cancel {task_id}")
 
         tree.add_command(tasks_group)
+
+        @tree.command(name="jobs", description="Job monitor summary and management")
+        @_everywhere
+        @app_commands.describe(action="Optional action to take", job_id="Job ID for the action")
+        @app_commands.choices(action=[
+            app_commands.Choice(name="dismiss", value="dismiss"),
+            app_commands.Choice(name="interested", value="interested"),
+            app_commands.Choice(name="applied", value="applied"),
+        ])
+        async def _cmd_jobs(
+            interaction: discord.Interaction,
+            action: Optional[app_commands.Choice[str]] = None,
+            job_id: Optional[int] = None,
+        ):
+            cmd_str = "/jobs"
+            if action:
+                cmd_str += f" {action.value}"
+            if job_id is not None:
+                cmd_str += f" {job_id}"
+            await _simple(interaction, cmd_str)

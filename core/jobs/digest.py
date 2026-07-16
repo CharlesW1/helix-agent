@@ -84,4 +84,5 @@ async def send_digest(store, notifier, threshold: int) -> dict:
     if confirmed_ids:
         await store.mark_notified(confirmed_ids)
     return {"sent": sent, "jobs_sent": len(confirmed_ids),
-            "failed_chunks": len(chunks) - sent, "overflow": overflow}
+            "failed_chunks": len(chunks) - sent, "overflow": overflow,
+            "confirmed_candidates": [c for c in enriched if c["id"] in confirmed_ids]}
