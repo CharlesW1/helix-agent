@@ -644,6 +644,14 @@ async def put_jobs_settings(body: dict):
     cfg = get_config()
     
     # Merge payload
+    if "enabled" in body and not isinstance(body["enabled"], bool):
+        raise HTTPException(422, "enabled must be a boolean")
+    for key in ("schedule", "scorer_backend", "scorer_model", "resume_path"):
+        if key in body and not isinstance(body[key], str):
+            raise HTTPException(422, f"{key} must be a string")
+    for key in ("score_threshold", "max_scored_per_run"):
+        if key in body and isinstance(body[key], bool):
+            raise HTTPException(422, f"{key} must be an integer")
     schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
     enabled = bool(body.get("enabled", cfg.jobs.enabled))
     try:
@@ -684,8 +692,10 @@ async def put_jobs_settings(body: dict):
         if _scheduler.get_job("job_monitor"):
             _scheduler.remove_job("job_monitor")
         if cfg.jobs.enabled:
+            # Keep in sync with main.py registration — 20h grace so a sleeping
+            # laptop still fires the missed daily run after waking.
             _scheduler.add_job(_job_service.run, trigger, id="job_monitor", max_instances=1,
-                               coalesce=True, misfire_grace_time=3600, replace_existing=True)
+                               coalesce=True, misfire_grace_time=20 * 3600, replace_existing=True)
     return {"next_run": (await jobs_status())["next_run"]}
 
 

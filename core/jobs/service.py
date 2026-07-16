@@ -100,9 +100,10 @@ class JobMonitorService:
                     await self.store.record_fetch(company["id"], ok=True, error=None)
                     summary["fetched"] += 1
                     summary["new_jobs"] += await self.store.sync_jobs(company["id"], result)
-                    summary["warnings"].extend(
-                        f"{company['name']}: {warning}" for warning in result.warnings
-                    )
+                    for warning in result.warnings:
+                        message = f"{company['name']}: {warning}"
+                        summary["warnings"].append(message)
+                        logger.warning(f"Fetch warning — {message}")
                 except Exception as exc:
                     fetch_errors += 1
                     message = f"{company['name']}: {exc}"
@@ -125,6 +126,10 @@ class JobMonitorService:
                 score_result = await matcher.score_pending(self.store, jobs_cfg, resume_text, resolved_model)
                 summary["scored"] = score_result["scored"]
                 summary["failed"] = score_result["failed"]
+                if summary["failed"]:
+                    message = f"Scoring failed for {summary['failed']} job(s)"
+                    summary["errors"].append(message)
+                    logger.warning(message)
             except Exception as exc:
                 message = f"Scoring failed: {exc}"
                 summary["errors"].append(message)
@@ -136,6 +141,10 @@ class JobMonitorService:
             )
             summary["sent"] = sent_result["sent"]
             summary["matched_jobs"] = sent_result["jobs_sent"]
+            if sent_result.get("failed_chunks"):
+                message = f"Digest delivery failed for {sent_result['failed_chunks']} message(s)"
+                summary["errors"].append(message)
+                logger.warning(message)
         except Exception as exc:
             message = f"Digest failed: {exc}"
             summary["errors"].append(message)
@@ -168,7 +177,10 @@ class JobMonitorService:
         """Fetch real description text for adapters that support it (bounded)."""
         capable = {}
         for company in companies:
-            adapter = get_adapter(company["adapter"])
+            try:
+                adapter = get_adapter(company["adapter"])
+            except Exception:
+                continue  # unknown adapter already recorded by the fetch loop
             if hasattr(adapter, "fetch_description"):
                 capable[company["id"]] = adapter
         if not capable:
@@ -199,7 +211,7 @@ class JobMonitorService:
         Skipped/running rows carry no health signal; with no prior run the
         baseline is 'success' so a first-ever failure still alerts."""
         prev_status = "success"
-        for run in await self.store.get_recent_runs(10):
+        for run in await self.store.get_recent_runs(50):
             if run["id"] == run_id or run["status"] in ("skipped", "running"):
                 continue
             prev_status = run["status"]

@@ -64,7 +64,7 @@ async def send_digest(store, notifier, threshold: int) -> dict:
     """Send new strong matches and stamp only messages confirmed by a notifier."""
     candidates, overflow = await store.digest_candidates(threshold, limit=10)
     if not candidates:
-        return {"sent": 0, "jobs_sent": 0, "overflow": 0}
+        return {"sent": 0, "jobs_sent": 0, "failed_chunks": 0, "overflow": 0}
 
     companies = await store.list_companies()
     names = {company["id"]: company["name"] for company in companies}
@@ -73,13 +73,15 @@ async def send_digest(store, notifier, threshold: int) -> dict:
         for candidate in candidates
     ]
 
+    chunks = _build_chunks(enriched, overflow)
     sent = 0
     confirmed_ids: list[int] = []
-    for message, job_ids in _build_chunks(enriched, overflow):
+    for message, job_ids in chunks:
         if await notifier.notify(message):
             sent += 1
             confirmed_ids.extend(job_ids)
 
     if confirmed_ids:
         await store.mark_notified(confirmed_ids)
-    return {"sent": sent, "jobs_sent": len(confirmed_ids), "overflow": overflow}
+    return {"sent": sent, "jobs_sent": len(confirmed_ids),
+            "failed_chunks": len(chunks) - sent, "overflow": overflow}

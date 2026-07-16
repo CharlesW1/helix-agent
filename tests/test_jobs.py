@@ -714,6 +714,28 @@ async def test_service_run_status_derivation(store, monkeypatch, tmp_path):
             runs = await store.get_recent_runs(1)
             assert runs[0]["status"] == "success"
 
+@pytest.mark.asyncio
+async def test_delivery_and_scorer_failures_mark_run_partial(store, tmp_path, monkeypatch):
+    """Per-job scorer failures and undelivered digest chunks must make the
+    run unhealthy (partial), not record success."""
+    await store.upsert_company("A", "greenhouse", {"slug": "a"})
+
+    class OkAdapter:
+        async def fetch(self, cfg, client): return FetchResult([], True, [])
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: OkAdapter())
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)), AsyncMock())
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 1, "failed": 2})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "failed_chunks": 1, "overflow": 0})):
+            summary = await service.run("manual")
+    runs = await store.get_recent_runs(1)
+    assert runs[0]["status"] == "partial"
+    assert any("Scoring failed for 2" in e for e in summary["errors"])
+    assert any("Digest delivery failed" in e for e in summary["errors"])
+
+
 # --- area 3: Health alerting ---
 @pytest.mark.asyncio
 async def test_health_alerting_transitions(store):
@@ -880,13 +902,20 @@ async def test_google_fetch_description():
     
     job = make_job(1, "123", url="https://www.google.com/job/123")
     res = await ad.fetch_description(job, FakeClient(html_text))
-    assert "Software Engineer" in res
-    assert "Minimum qualifications" in res
+    # Content is sliced at the qualifications heading (title comes from the
+    # job row, not the description) and carries no HTML.
+    assert res.startswith("Minimum qualifications")
     assert "<" not in res
     
+    # Nav/boilerplate before the qualifications heading is sliced off.
+    noisy = html_text.replace("<h1>", "<nav>Jobs Home Sign in</nav><h1>")
+    res_sliced = await ad.fetch_description(job, FakeClient(noisy))
+    assert res_sliced.startswith("Minimum qualifications")
+
     class RaisingClient:
         async def get(self, url, **kw):
             raise RuntimeError("network")
-            
-    res_none = await ad.fetch_description(job, RaisingClient())
-    assert res_none is None
+
+    # Failures propagate so the service records a per-job warning.
+    with pytest.raises(RuntimeError, match="network"):
+        await ad.fetch_description(job, RaisingClient())

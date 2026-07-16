@@ -60,14 +60,16 @@ class GoogleCareersAdapter:
         return FetchResult(jobs=jobs, complete=False, warnings=warnings)
 
     async def fetch_description(self, job, client) -> str | None:
-        try:
-            from core.jobs.adapters.base import strip_html, checked_get
-            import re
-            resp = await checked_get(client, job.url, self.allowed_hosts)
-            text = resp.text
-            body_match = re.search(r"<body.*?>(.*?)</body>", text, re.DOTALL | re.IGNORECASE)
-            if body_match:
-                return strip_html(body_match.group(1))
-            return strip_html(text)
-        except Exception:
-            return None
+        """Fetch the job detail page and return its plain text. Network/parse
+        errors propagate — the service records them as per-job warnings."""
+        from core.jobs.adapters.base import strip_html
+        resp = await checked_get(client, job.url, self.allowed_hosts)
+        text = resp.text
+        body_match = re.search(r"<body.*?>(.*?)</body>", text, re.DOTALL | re.IGNORECASE)
+        plain = strip_html(body_match.group(1) if body_match else text)
+        # Detail pages open the role content with this heading; slicing there
+        # drops nav/boilerplate that would eat the scorer's character budget.
+        anchor = plain.find("Minimum qualifications")
+        if anchor > 0:
+            plain = plain[anchor:]
+        return plain[:8000] or None
