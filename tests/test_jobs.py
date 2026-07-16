@@ -321,6 +321,38 @@ async def test_google_adapter_parses_first_page():
 
 
 @pytest.mark.asyncio
+async def test_google_adapter_reads_embedded_blob():
+    """Results pages embed full job records (ds:1 blob): real locations and
+    descriptions must come from there, not placeholders."""
+    html_text = (FIXTURES / "google_results.html").read_text()
+    ad = get_adapter("google")
+    res = await ad.fetch({"queries": ["software engineer"]}, FakeClient(html_text))
+    assert len(res.jobs) == 2
+    by_id = {j.external_id: j for j in res.jobs}
+    sunnyvale = by_id["87598862385980102"]
+    assert sunnyvale.location == "Sunnyvale, CA, USA"
+    assert sunnyvale.title == "Staff Software Engineer, Accelerator Platform Software"
+    assert "Minimum qualifications" in sunnyvale.description
+    assert "<" not in sunnyvale.description
+    assert by_id["72271215732892358"].location == "Sydney NSW, Australia"
+    # Blob present → no layout-change warning
+    assert not any("ds:1" in w for w in res.warnings)
+
+
+@pytest.mark.asyncio
+async def test_google_adapter_blobless_page_falls_back():
+    """A page without the ds:1 blob (layout change) still yields link-derived
+    jobs with placeholder descriptions, plus a warning."""
+    html_text = (FIXTURES / "google.html").read_text()
+    ad = get_adapter("google")
+    res = await ad.fetch({"queries": ["q"], "location": "NYC"}, FakeClient(html_text))
+    assert len(res.jobs) >= 3
+    assert all(j.description.startswith("(Google Careers listing:") for j in res.jobs)
+    assert all(j.location == "NYC" for j in res.jobs)  # config fallback
+    assert any("ds:1" in w for w in res.warnings)
+
+
+@pytest.mark.asyncio
 async def test_google_adapter_never_paginates():
     ad = get_adapter("google")
     client = FakeClient((FIXTURES / "google.html").read_text())

@@ -11,9 +11,46 @@ import re
 from urllib.parse import quote
 
 from core.jobs.models import FetchResult, Job
-from core.jobs.adapters.base import checked_get
+from core.jobs.adapters.base import checked_get, strip_html
 
 _LINK_RE = re.compile(r'"jobs/results/(\d+)-([^"?]*)')
+# Server-rendered results pages embed the full job records in an
+# AF_initDataCallback blob (key ds:1): per row, [0]=requisition id,
+# [1]=title, [3]=responsibilities HTML, [4]=qualifications HTML,
+# [9]=locations [[display, [address], city, zip, state, country], ...],
+# [10]=about-the-job HTML. Verified against live pages 2026-07-16.
+_BLOB_RE = re.compile(r"AF_initDataCallback\(\{key: 'ds:1'.*?data:(\[.*?\]), sideChannel", re.DOTALL)
+_DESCRIPTION_FIELDS = (4, 10, 3)  # qualifications first — they matter most to the scorer
+_MAX_DESCRIPTION_CHARS = 8000
+
+
+def _parse_embedded_jobs(html_text: str) -> dict:
+    """Extract {requisition_id: {title, location, description}} from the ds:1
+    blob. Returns {} if the blob is missing or unparseable (layout change)."""
+    m = _BLOB_RE.search(html_text)
+    if not m:
+        return {}
+    try:
+        data = json.loads(m.group(1))
+        rows = data[0] or []
+    except (ValueError, IndexError, TypeError):
+        return {}
+    out = {}
+    for row in rows:
+        try:
+            req_id = str(row[0])
+            locations = row[9] or []
+            location = "; ".join(loc[0] for loc in locations if loc and loc[0]) or None
+            parts = []
+            for idx in _DESCRIPTION_FIELDS:
+                field = row[idx]
+                if isinstance(field, list) and len(field) > 1 and field[1]:
+                    parts.append(strip_html(field[1]))
+            description = "\n\n".join(parts)[:_MAX_DESCRIPTION_CHARS] or None
+            out[req_id] = {"title": row[1], "location": location, "description": description}
+        except (IndexError, TypeError):
+            continue
+    return out
 
 
 class GoogleCareersAdapter:
@@ -42,18 +79,29 @@ class GoogleCareersAdapter:
             matches = _LINK_RE.findall(html_text)
             if not matches:
                 warnings.append(f"query {q!r}: no job links found — page layout may have changed")
+                continue
+            embedded = _parse_embedded_jobs(html_text)
+            if not embedded:
+                warnings.append(
+                    f"query {q!r}: embedded job data (ds:1 blob) not found — "
+                    "locations/descriptions unavailable, page layout may have changed"
+                )
             for req_id, slug in matches:
                 if req_id in seen:
                     continue
                 seen.add(req_id)
-                title = slug.replace("-", " ").strip().title()
+                meta = embedded.get(req_id, {})
+                title = meta.get("title") or slug.replace("-", " ").strip().title()
+                description = meta.get("description") or (
+                    f"(Google Careers listing: {title} — open URL for full description)"
+                )
                 jobs.append(Job(
                     company_id=0,
                     external_id=req_id,
                     title=title,
                     url=f"https://www.google.com/about/careers/applications/jobs/results/{req_id}-{slug}",
-                    description=f"(Google Careers listing: {title} — open URL for full description)",
-                    location=cfg.get("location"),
+                    description=description,
+                    location=meta.get("location") or cfg.get("location"),
                     department=None, posted_at=None,
                     raw_json=json.dumps({"query": q, "id": req_id, "slug": slug}),
                 ))
