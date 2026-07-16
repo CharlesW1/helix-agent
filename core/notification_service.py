@@ -32,17 +32,19 @@ class NotificationService:
 
     # ── Notify ─────────────────────────────────────────────────────────────
 
-    async def notify(self, message: str) -> None:
+    async def notify(self, message: str) -> bool:
         """Send *message* to all configured notification targets.
 
         Reads config fresh each call so edits via the web UI take effect
         without a restart.
+
+        Returns True if at least one send succeeds, False otherwise.
         """
         cfg = get_config()
         notif = cfg.notifications
 
         if not notif.enabled:
-            return
+            return False
 
         sent = False
 
@@ -74,3 +76,5 @@ class NotificationService:
             logger.debug(
                 "Notification not delivered — no enabled targets configured."
             )
+
+        return sent

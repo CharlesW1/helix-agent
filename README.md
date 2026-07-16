@@ -28,6 +28,14 @@ Helix ships with four built-in themes — each available in dark and light mode.
 
 ## What You Get
 
+### Job Monitor
+
+Helix can fetch configured company job boards daily, score new postings against
+`~/.helix/workspace/jobs/resume.md`, and deliver strong matches through the
+configured notification channel. Enable it in the admin dashboard’s **Jobs**
+tab, add companies using a supported ATS adapter, and keep the resume profile
+factual. See `docs/superpowers/runbooks/onboard-company.md` for onboarding.
+
 - **Persistent agent identity** — your agent has a name, personality, and memory that survives across sessions
 - **Web admin UI** — chat with your agent, manage sessions, view logs, configure settings from your browser
 - **Discord + Telegram Integration** — optional always-on messaging so you can talk to your agent from your phone (Discord supports both native `/slash` commands with autocomplete and plain-text `/command` messages)

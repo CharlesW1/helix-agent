@@ -106,6 +106,16 @@ class NotificationsConfig(BaseModel):
     telegram_user_id: int = 0   # Telegram user ID to DM on task completion
 
 
+class JobsConfig(BaseModel):
+    enabled: bool = False
+    schedule: str = "0 1 * * *"
+    score_threshold: int = 70
+    scorer_backend: str = "claude"
+    scorer_model: str = "claude-haiku-4-5"
+    max_scored_per_run: int = 30
+    resume_path: str = "~/.helix/workspace/jobs/resume.md"
+
+
 class CronJob(BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
     name: str
@@ -129,6 +139,7 @@ class HelixConfig(BaseModel):
     persona: PersonaConfig = Field(default_factory=PersonaConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    jobs: JobsConfig = Field(default_factory=JobsConfig)
     crons: list[CronJob] = Field(default_factory=list)
     log_level: str = "INFO"
     heartbeat_interval_minutes: int = 30

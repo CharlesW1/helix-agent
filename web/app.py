@@ -47,6 +47,8 @@ _session_manager = None
 _agent_loop = None
 _scheduler = None
 _queue_manager = None
+_job_store = None
+_job_service = None
 
 # ─── Login brute-force protection ─────────────────────────────────────────────
 # Maps client IP -> deque of failed-attempt timestamps.
@@ -103,6 +105,16 @@ def init_web(session_manager, agent_loop, scheduler=None, queue_manager=None):
     _agent_loop = agent_loop
     _scheduler = scheduler
     _queue_manager = queue_manager
+
+
+def init_jobs_web(store, service):
+    global _job_store, _job_service
+    _job_store, _job_service = store, service
+
+
+def _jobs_ready():
+    if not _job_store or not _job_service:
+        raise HTTPException(503, "Job monitor not initialized")
 
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
@@ -577,6 +589,131 @@ async def _execute_cron(cron_id: str):
     if cron2:
         cron2.last_run = datetime.now(tz).isoformat()
         _save(cfg2)
+
+
+# ─── Jobs API ────────────────────────────────────────────────────────────────
+
+@app.get("/api/jobs", dependencies=[Depends(require_auth)])
+async def list_jobs(company: int | None = None, min_score: int | None = None,
+                    user_state: str | None = None, include_closed: bool = False,
+                    limit: int = 100, offset: int = 0):
+    _jobs_ready()
+    limit = min(max(limit, 1), 500)
+    jobs = await _job_store.list_jobs(company, user_state, include_closed, limit, offset, min_score)
+    return jobs
+
+
+@app.get("/api/jobs/status", dependencies=[Depends(require_auth)])
+async def jobs_status():
+    _jobs_ready()
+    from core.jobs.matcher import SAFE_BACKENDS, _BACKENDS
+    cfg = get_config()
+    scheduled = _scheduler.get_job("job_monitor") if _scheduler else None
+    return {"enabled": cfg.jobs.enabled, "schedule": cfg.jobs.schedule,
+            "next_run": scheduled.next_run_time.isoformat() if scheduled and scheduled.next_run_time else None,
+            "last_run": _job_service.last_run, "running": _job_service.running,
+            "companies": await _job_store.list_companies(),
+            "unscored": len(await _job_store.unscored_jobs(10000)),
+            "safe_backends": sorted(SAFE_BACKENDS),
+            "blocked_backends": sorted(set(_BACKENDS) - SAFE_BACKENDS)}
+
+
+@app.get("/api/jobs/settings", dependencies=[Depends(require_auth)])
+async def get_jobs_settings():
+    from core.jobs.adapters import ADAPTERS
+    from core.jobs.matcher import SAFE_BACKENDS
+    cfg = get_config()
+    return {**cfg.jobs.model_dump(), "adapters": sorted(ADAPTERS),
+            "backends": sorted(SAFE_BACKENDS)}
+
+
+@app.put("/api/jobs/settings", dependencies=[Depends(require_auth)])
+async def put_jobs_settings(body: dict):
+    from apscheduler.triggers.cron import CronTrigger
+    from core.jobs.matcher import SAFE_BACKENDS
+    cfg = get_config()
+    schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
+    try:
+        trigger = CronTrigger.from_crontab(schedule, timezone=cfg.timezone)
+    except Exception as exc:
+        raise HTTPException(422, f"Invalid cron expression: {exc}")
+    if "scorer_backend" in body and body["scorer_backend"] not in SAFE_BACKENDS:
+        raise HTTPException(422, f"scorer_backend must be one of {sorted(SAFE_BACKENDS)}")
+    for field in ("enabled", "score_threshold", "scorer_backend", "scorer_model", "max_scored_per_run", "resume_path"):
+        if field in body:
+            setattr(cfg.jobs, field, body[field])
+    cfg.jobs.schedule = schedule
+    save_config(cfg)
+    if _scheduler:
+        if _scheduler.get_job("job_monitor"):
+            _scheduler.remove_job("job_monitor")
+        if cfg.jobs.enabled:
+            _scheduler.add_job(_job_service.run, trigger, id="job_monitor", max_instances=1,
+                               coalesce=True, misfire_grace_time=3600, replace_existing=True)
+    return {"next_run": (await jobs_status())["next_run"]}
+
+
+@app.get("/api/jobs/companies", dependencies=[Depends(require_auth)])
+async def list_job_companies():
+    _jobs_ready()
+    return await _job_store.list_companies()
+
+
+@app.post("/api/jobs/companies", dependencies=[Depends(require_auth)])
+async def add_job_company(body: dict):
+    import httpx
+    from core.jobs.adapters import get_adapter
+    _jobs_ready()
+    try:
+        adapter = get_adapter(body["adapter"])
+        config = adapter.config_schema(body.get("adapter_config", {}))
+        async with httpx.AsyncClient() as client:
+            result = await adapter.fetch(config, client)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(422, str(exc))
+    except Exception as exc:
+        raise HTTPException(422, f"Test fetch failed: {exc}")
+    company_id = await _job_store.upsert_company(body.get("name", "").strip(), body["adapter"], config)
+    for job in result.jobs: job.company_id = company_id
+    await _job_store.sync_jobs(company_id, result)
+    return {"id": company_id}
+
+
+@app.patch("/api/jobs/companies/{company_id}", dependencies=[Depends(require_auth)])
+async def update_job_company(company_id: int, body: dict):
+    _jobs_ready()
+    try:
+        await _job_store.update_company(company_id, **body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"status": "ok"}
+
+
+@app.delete("/api/jobs/companies/{company_id}", dependencies=[Depends(require_auth)])
+async def delete_job_company(company_id: int):
+    _jobs_ready(); await _job_store.delete_company(company_id); return {"status": "deleted"}
+
+
+@app.post("/api/jobs/run", dependencies=[Depends(require_auth)])
+async def run_jobs_now():
+    _jobs_ready()
+    if _job_service.running: raise HTTPException(409, "run already in progress")
+    asyncio.create_task(_job_service.run()); return {"started": True}
+
+
+@app.get("/api/jobs/{job_id:int}", dependencies=[Depends(require_auth)])
+async def get_job(job_id: int):
+    _jobs_ready(); job = await _job_store.get_job(job_id)
+    if not job: raise HTTPException(404, "Job not found")
+    return job
+
+
+@app.patch("/api/jobs/{job_id:int}/state", dependencies=[Depends(require_auth)])
+async def set_job_state(job_id: int, body: dict):
+    _jobs_ready(); state = body.get("state")
+    if state not in {"new", "interested", "dismissed", "applied"}: raise HTTPException(422, "Invalid state")
+    if not await _job_store.get_job(job_id): raise HTTPException(404, "Job not found")
+    await _job_store.set_user_state(job_id, state); return {"status": "ok"}
 
 
 # ─── Snapshot API ────────────────────────────────────────────────────────────
