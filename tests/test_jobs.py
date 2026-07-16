@@ -533,7 +533,7 @@ async def test_run_isolates_adapter_failures(store, monkeypatch, tmp_path):
     monkeypatch.setattr("core.jobs.adapters.greenhouse.GreenhouseAdapter.fetch", fake_fetch)
     service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)), AsyncMock())
     with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
-        with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "overflow": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "overflow": 0})):
             summary = await service.run()
 
     companies = {company["name"]: company for company in await store.list_companies()}
@@ -546,8 +546,16 @@ async def test_run_isolates_adapter_failures(store, monkeypatch, tmp_path):
 async def test_run_rejects_concurrent(store):
     service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
     async with service._lock:
+        # Scheduled overlap records a skipped run instead of raising, so
+        # APScheduler doesn't log it as a job error.
+        assert await service.run(source="scheduled") is None
+        runs = await store.get_recent_runs(1)
+        assert runs and runs[0]["status"] == "skipped"
+        # Non-scheduled callers still get the loud failure.
         with pytest.raises(RuntimeError, match="run already in progress"):
-            await service.run()
+            await service.run(source="manual")
+        # And the manual API path reports busy without spawning.
+        assert service.start("manual") is False
 
 
 def test_jobs_config_defaults():

@@ -646,8 +646,11 @@ async def put_jobs_settings(body: dict):
     # Merge payload
     schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
     enabled = bool(body.get("enabled", cfg.jobs.enabled))
-    score_threshold = int(body.get("score_threshold", cfg.jobs.score_threshold))
-    max_scored_per_run = int(body.get("max_scored_per_run", cfg.jobs.max_scored_per_run))
+    try:
+        score_threshold = int(body.get("score_threshold", cfg.jobs.score_threshold))
+        max_scored_per_run = int(body.get("max_scored_per_run", cfg.jobs.max_scored_per_run))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "score_threshold and max_scored_per_run must be integers")
     scorer_backend = str(body.get("scorer_backend", cfg.jobs.scorer_backend)).strip()
     scorer_model = str(body.get("scorer_model", cfg.jobs.scorer_model)).strip()
     resume_path = str(body.get("resume_path", cfg.jobs.resume_path)).strip()

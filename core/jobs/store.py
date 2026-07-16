@@ -377,3 +377,33 @@ class JobStore:
         runs = await self.get_recent_runs(1)
         return runs[0] if runs else None
 
+    # ── Stale scores / enrichment ────────────────────────────────────
+
+    async def update_job_description(self, job_id: int, description: str) -> None:
+        await self._db.execute(
+            "UPDATE jobs SET description=? WHERE id=?", (description, job_id)
+        )
+        await self._db.commit()
+
+    async def count_stale_scores(self, resume_hash: str, prompt_version: str) -> int:
+        cur = await self._db.execute(
+            "SELECT COUNT(*) FROM scores s JOIN jobs j ON j.id = s.job_id "
+            "WHERE j.closed_at IS NULL AND s.score IS NOT NULL "
+            "AND (s.resume_hash != ? OR s.prompt_version != ?)",
+            (resume_hash, prompt_version),
+        )
+        return (await cur.fetchone())[0]
+
+    async def reset_stale_scores(self, resume_hash: str, prompt_version: str) -> int:
+        """Clear stale scores so the rows re-enter the unscored pipeline
+        (score IS NULL AND attempts < 3) on the next run."""
+        cur = await self._db.execute(
+            "UPDATE scores SET score=NULL, attempts=0, last_error=NULL "
+            "WHERE score IS NOT NULL "
+            "AND (resume_hash != ? OR prompt_version != ?) "
+            "AND job_id IN (SELECT id FROM jobs WHERE closed_at IS NULL)",
+            (resume_hash, prompt_version),
+        )
+        await self._db.commit()
+        return cur.rowcount
+

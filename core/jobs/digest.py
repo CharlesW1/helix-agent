@@ -73,16 +73,13 @@ async def send_digest(store, notifier, threshold: int) -> dict:
         for candidate in candidates
     ]
 
-    jobs_sent = len(enriched)
-    chunks = _build_chunks(enriched, overflow)
-    
     sent = 0
     confirmed_ids: list[int] = []
-    for message, job_ids in chunks:
+    for message, job_ids in _build_chunks(enriched, overflow):
         if await notifier.notify(message):
             sent += 1
             confirmed_ids.extend(job_ids)
 
     if confirmed_ids:
         await store.mark_notified(confirmed_ids)
-    return {"sent": sent, "jobs_sent": jobs_sent, "overflow": overflow}
+    return {"sent": sent, "jobs_sent": len(confirmed_ids), "overflow": overflow}

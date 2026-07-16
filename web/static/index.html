@@ -1804,11 +1804,18 @@ function helixApp() {
       let polls = 0;
       const poll = async () => {
         await this.loadJobsStatus();
-        if (this.jobsStatus.running && polls < 60) {
-          polls++;
-          setTimeout(poll, 3000);
+        if (this.jobsStatus.running) {
+          if (polls < 200) {  // ~10 min; a run should never take this long
+            polls++;
+            setTimeout(poll, 3000);
+          } else {
+            this.jobsError.settings = 'Run still in progress — check the status bar later.';
+          }
         } else {
-          this.jobsRunResult = this.jobsStatus.last_run || null;
+          const lastRun = this.jobsStatus.last_run;
+          try {
+            this.jobsRunResult = lastRun?.summary_json ? JSON.parse(lastRun.summary_json) : null;
+          } catch { this.jobsRunResult = null; }
           await this.loadJobs();
         }
       };

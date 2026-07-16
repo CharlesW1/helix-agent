@@ -7,6 +7,7 @@ import logging
 import re
 import tempfile
 import os
+from pathlib import Path
 
 from core import cli_backend
 
@@ -103,7 +104,6 @@ class CodexBackend:
             if proc.returncode != 0:
                 logger.error(f"Codex backend failed: {err.decode(errors='replace')[:200]}")
                 return None
-            from pathlib import Path
             return parse_scores(Path(outfile).read_text(errors="replace"))
         finally:
             try:

@@ -15,8 +15,14 @@ from core.jobs.adapters import get_adapter
 
 logger = logging.getLogger("helix.jobs")
 
+ENRICH_MAX_PER_RUN = 10
+# Descriptions shorter than this are treated as placeholders worth enriching.
+ENRICH_MIN_DESCRIPTION_CHARS = 200
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
 
 class JobMonitorService:
     """Coordinates a complete monitor run without overlapping executions."""
@@ -33,47 +39,58 @@ class JobMonitorService:
     def running(self) -> bool:
         return self._lock.locked() or (self._task is not None and not self._task.done())
 
-    def start(self, source: str = "scheduled") -> bool:
-        if self.running:
-            if source == "scheduled":
-                asyncio.create_task(self.store.record_skipped_run(source))
-            return False
+    def start(self, source: str) -> bool:
+        """Atomically claim and spawn a run. Returns False if one is active.
 
-        self._task = asyncio.create_task(self._run_internal(source))
-        self._task.add_done_callback(self._on_done)
+        Synchronous check-then-spawn is race-free on a single event loop;
+        `running` covers both the spawned-but-not-started window (_task) and
+        the executing window (_lock).
+        """
+        if self.running:
+            return False
+        self._task = asyncio.create_task(self._run_locked(source))
+        self._task.add_done_callback(self._log_unexpected_failure)
         return True
 
     async def run(self, source: str = "scheduled") -> dict | None:
-        # Compatibility for scheduler and older callers
+        """Run to completion. A scheduled firing that overlaps an active run
+        records a 'skipped' row instead of raising (APScheduler would log the
+        exception as a job error); other callers get the original exception."""
         if not self.start(source):
+            if source == "scheduled":
+                await self.store.record_skipped_run(source)
+                logger.info("Job monitor firing skipped — a run is already active")
+                return None
             raise RuntimeError("run already in progress")
         return await self._task
 
-    def _on_done(self, task):
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.exception("Unexpected exception in job monitor run")
+    @staticmethod
+    def _log_unexpected_failure(task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc:
+            logger.error("Job monitor run crashed", exc_info=exc)
 
-    async def _run_internal(self, source: str) -> dict:
+    async def _run_locked(self, source: str) -> dict:
         async with self._lock:
-            cfg = self._cfg_getter()
-            jobs_cfg = cfg.jobs
-            summary = {
-            "started_at": _now(), "fetched": 0, "new_jobs": 0,
-            "scored": 0, "failed": 0, "matched_jobs": 0, "errors": [], "warnings": [],
+            return await self._run(source)
+
+    async def _run(self, source: str) -> dict:
+        cfg = self._cfg_getter()
+        jobs_cfg = cfg.jobs
+        summary = {
+            "started_at": _now(), "fetched": 0, "new_jobs": 0, "scored": 0,
+            "failed": 0, "matched_jobs": 0, "sent": 0, "errors": [], "warnings": [],
         }
-
-        logger.info(f"Starting job monitor run (source: {source})")
+        logger.info(f"Job monitor run started (source={source})")
         run_id = await self.store.create_run(source)
-        start_time = datetime.now()
+        started = datetime.now(timezone.utc)
 
+        fetch_errors = 0
         async with httpx.AsyncClient() as client:
-            # 1. Fetch
-            enabled_companies = [c for c in await self.store.list_companies() if c["enabled"]]
-            for company in enabled_companies:
+            enabled = [c for c in await self.store.list_companies() if c["enabled"]]
+            for company in enabled:
                 try:
                     adapter = get_adapter(company["adapter"])
                     adapter_cfg = json.loads(company["adapter_config"])
@@ -87,49 +104,21 @@ class JobMonitorService:
                         f"{company['name']}: {warning}" for warning in result.warnings
                     )
                 except Exception as exc:
+                    fetch_errors += 1
                     message = f"{company['name']}: {exc}"
                     await self.store.record_fetch(company["id"], ok=False, error=message)
                     summary["errors"].append(message)
-                    logger.warning(message)
+                    logger.warning(f"Fetch failed — {message}")
 
-            # 2. Enrich descriptions
-            enrich_fetches = 0
-            for company in enabled_companies:
-                if enrich_fetches >= 10:
-                    break
-                adapter = get_adapter(company["adapter"])
-                if not hasattr(adapter, "fetch_description"):
-                    continue
-                unscored = await self.store.unscored_jobs(100)
-                for job_dict in unscored:
-                    if enrich_fetches >= 10:
-                        break
-                    if job_dict["company_id"] != company["id"]:
-                        continue
-                    desc = job_dict["description"] or ""
-                    if not desc or desc.startswith("(Google Careers listing:"):
-                        try:
-                            from core.jobs.models import Job
-                            job_obj = Job(**{k: v for k, v in job_dict.items() if k in Job.__annotations__})
-                            new_desc = await adapter.fetch_description(job_obj, client)
-                            if new_desc:
-                                await self.store._db.execute("UPDATE jobs SET description=? WHERE id=?", (new_desc, job_dict["id"]))
-                                await self.store._db.commit()
-                        except Exception as exc:
-                            warn_msg = f"Enrichment failed for job {job_dict['id']}: {exc}"
-                            summary["warnings"].append(warn_msg)
-                            logger.warning(warn_msg)
-                        finally:
-                            enrich_fetches += 1
+            await self._enrich_descriptions(client, enabled, summary)
 
-        # 3. Score
         try:
             resume_path = Path(jobs_cfg.resume_path).expanduser()
             resume_text = await asyncio.to_thread(resume_path.read_text)
         except OSError as exc:
-            err = f"Resume unavailable: {exc}"
-            summary["errors"].append(err)
-            logger.warning(err)
+            message = f"Resume unavailable: {exc}"
+            summary["errors"].append(message)
+            logger.warning(message)
         else:
             try:
                 resolved_model = cfg.models.resolve(jobs_cfg.scorer_model) if jobs_cfg.scorer_backend == "claude" else jobs_cfg.scorer_model
@@ -137,51 +126,88 @@ class JobMonitorService:
                 summary["scored"] = score_result["scored"]
                 summary["failed"] = score_result["failed"]
             except Exception as exc:
-                err = f"Scoring failed: {exc}"
-                summary["errors"].append(err)
-                logger.warning(err)
+                message = f"Scoring failed: {exc}"
+                summary["errors"].append(message)
+                logger.warning(message)
 
-        # 4. Digest
         try:
             sent_result = await digest.send_digest(
                 self.store, self._notifier, jobs_cfg.score_threshold
             )
+            summary["sent"] = sent_result["sent"]
             summary["matched_jobs"] = sent_result["jobs_sent"]
         except Exception as exc:
-            err = f"Digest failed: {exc}"
-            summary["errors"].append(err)
-            logger.warning(err)
+            message = f"Digest failed: {exc}"
+            summary["errors"].append(message)
+            logger.warning(message)
 
-        # Determine status
-        status = "success"
-        if summary["errors"]:
+        if enabled and fetch_errors == len(enabled):
+            status = "failed"
+        elif summary["errors"]:
             status = "partial"
-            fetch_err_count = len([e for e in summary["errors"] if any(c["name"] in e for c in enabled_companies)])
-            if enabled_companies and fetch_err_count >= len(enabled_companies):
-                status = "failed"
-
+        else:
+            status = "success"
         await self.store.update_run(run_id, status, summary)
 
-        # 5. Alerting
         try:
-            recent = await self.store.get_recent_runs(2)
-            if len(recent) == 2:
-                prev = recent[1]
-                if status in ("partial", "failed") and prev["status"] == "success":
-                    errors_text = "\n".join(summary["errors"])[:500]
-                    msg = f"Job monitor run {status} with errors:\n{errors_text}"
-                    ok = await self._notifier.notify(msg, "admin")
-                    if not ok:
-                        logger.warning("Failed to send failure alert DM")
-                elif status == "success" and prev["status"] in ("partial", "failed"):
-                    ok = await self._notifier.notify("Job monitor run recovered and is now successful.", "admin")
-                    if not ok:
-                        logger.warning("Failed to send recovery alert DM")
+            await self._send_health_alert(run_id, status, summary)
         except Exception as exc:
-            logger.warning(f"Failed to check/send failure alert: {exc}")
+            logger.warning(f"Health alert failed: {exc}")
 
-        duration = (datetime.now() - start_time).total_seconds()
-        logger.info(f"Run complete in {duration:.1f}s. fetched={summary['fetched']}, new={summary['new_jobs']}, scored={summary['scored']}, failed={summary['failed']}, sent={summary['matched_jobs']}")
-
+        duration = (datetime.now(timezone.utc) - started).total_seconds()
+        logger.info(
+            f"Job monitor run {status} in {duration:.1f}s — "
+            f"fetched={summary['fetched']} new={summary['new_jobs']} "
+            f"scored={summary['scored']} failed={summary['failed']} "
+            f"matched={summary['matched_jobs']}"
+        )
         self.last_run = summary
         return summary
+
+    async def _enrich_descriptions(self, client, companies, summary) -> None:
+        """Fetch real description text for adapters that support it (bounded)."""
+        capable = {}
+        for company in companies:
+            adapter = get_adapter(company["adapter"])
+            if hasattr(adapter, "fetch_description"):
+                capable[company["id"]] = adapter
+        if not capable:
+            return
+        from core.jobs.models import Job
+        budget = ENRICH_MAX_PER_RUN
+        for job_dict in await self.store.unscored_jobs(100):
+            if budget <= 0:
+                break
+            adapter = capable.get(job_dict["company_id"])
+            if adapter is None:
+                continue
+            if len(job_dict.get("description") or "") >= ENRICH_MIN_DESCRIPTION_CHARS:
+                continue
+            budget -= 1
+            try:
+                job = Job(**{k: v for k, v in job_dict.items() if k in Job.__annotations__})
+                text = await adapter.fetch_description(job, client)
+                if text:
+                    await self.store.update_job_description(job_dict["id"], text)
+            except Exception as exc:
+                message = f"Enrichment failed for job #{job_dict['id']}: {exc}"
+                summary["warnings"].append(message)
+                logger.warning(message)
+
+    async def _send_health_alert(self, run_id: int, status: str, summary: dict) -> None:
+        """DM the owner on health transitions only (never repeat while failing).
+        Skipped/running rows carry no health signal; with no prior run the
+        baseline is 'success' so a first-ever failure still alerts."""
+        prev_status = "success"
+        for run in await self.store.get_recent_runs(10):
+            if run["id"] == run_id or run["status"] in ("skipped", "running"):
+                continue
+            prev_status = run["status"]
+            break
+        if status in ("partial", "failed") and prev_status == "success":
+            errors_text = "\n".join(summary["errors"])[:500] or "(no error detail)"
+            if not await self._notifier.notify(f"⚠️ Job monitor run {status}:\n{errors_text}"):
+                logger.warning("Failed to deliver job-monitor failure alert")
+        elif status == "success" and prev_status in ("partial", "failed"):
+            if not await self._notifier.notify("✅ Job monitor recovered — latest run succeeded."):
+                logger.warning("Failed to deliver job-monitor recovery alert")
