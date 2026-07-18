@@ -579,7 +579,7 @@
           <div class="font-bold text-sm" style="color: var(--logo-title); letter-spacing: -0.02em;">Helix</div>
           <div class="flex items-center gap-1.5 mt-0.5">
             <span class="dot-green"></span>
-            <span class="text-xs font-medium text-emerald-400" x-text="health.status || 'checking'"></span>
+            <span class="text-xs font-medium text-emerald-400" x-text="healthLoading ? 'checking...' : (health.status || 'unknown')"></span>
             <span class="live-badge ml-1">LIVE</span>
           </div>
         </div>
@@ -655,7 +655,7 @@
         </div>
         <div class="flex items-center gap-2 text-xs text-slate-600 bg-white/[0.03] border border-white/5 rounded-lg px-3 py-2">
           <span class="dot-green"></span>
-          <span x-text="health.status === 'ok' ? 'All systems operational' : (health.status || 'Checking...')"></span>
+          <span x-text="healthLoading ? 'Checking...' : (health.status === 'ok' ? 'All systems operational' : (health.status || 'Unknown'))"></span>
         </div>
       </div>
 
@@ -665,18 +665,18 @@
           <div class="text-xs text-slate-600 mb-2 font-medium uppercase tracking-wider">Status</div>
           <div class="flex items-center gap-2">
             <span class="dot-green"></span>
-            <span class="text-xl font-bold" :class="health.status === 'ok' ? 'text-emerald-400' : 'text-red-400'" x-text="health.status || '...'"></span>
+            <span class="text-xl font-bold" :class="health.status === 'ok' ? 'text-emerald-400' : 'text-red-400'" x-text="healthLoading ? '...' : (health.status || '...')"></span>
           </div>
           <div class="text-xs text-slate-700 mt-2">All services healthy</div>
         </div>
         <div class="card stat-card p-5">
           <div class="text-xs text-slate-600 mb-2 font-medium uppercase tracking-wider">Sessions</div>
-          <div class="text-3xl font-bold" style="color: var(--accent-light);" x-text="health.sessions || 0"></div>
+          <div class="text-3xl font-bold" style="color: var(--accent-light);" x-text="healthLoading ? '—' : (health.sessions || 0)"></div>
           <div class="text-xs text-slate-700 mt-2">active sessions</div>
         </div>
         <div class="card stat-card p-5">
           <div class="text-xs text-slate-600 mb-2 font-medium uppercase tracking-wider">Uptime</div>
-          <div class="text-2xl font-bold text-slate-200" x-text="formatUptime(health.uptime || 0)"></div>
+          <div class="text-2xl font-bold text-slate-200" x-text="healthLoading ? '—' : formatUptime(health.uptime || 0)"></div>
         </div>
         <div class="card stat-card p-5">
           <div class="text-xs text-slate-600 mb-2 font-medium uppercase tracking-wider">Channels</div>
@@ -684,7 +684,7 @@
             <template x-for="ch in (health.channels || [])" :key="ch">
               <span class="chip" x-text="ch"></span>
             </template>
-            <span x-show="!(health.channels || []).length" class="text-slate-600 text-sm">none</span>
+            <span x-show="!(health.channels || []).length" class="text-slate-600 text-sm" x-text="healthLoading ? '—' : 'none'"></span>
           </div>
         </div>
       </div>
@@ -1495,6 +1495,7 @@ function helixApp() {
       { id: 'files',    label: 'Files',    icon: '⊞' },
     ],
     health: {},
+    healthLoading: true,
     config: { discord: {}, telegram: {}, models: { roster: [] } },
     sessions: [],
     transcript: {},
@@ -1660,10 +1661,12 @@ function helixApp() {
     },
 
     async loadHealth() {
+      this.healthLoading = true;
       try {
-        const r = await fetch('/health');
-        this.health = await r.json();
+        const r = await this.api('/api/status');
+        if (r.ok) this.health = await r.json();
       } catch {}
+      this.healthLoading = false;
     },
 
     async loadConfig() {
