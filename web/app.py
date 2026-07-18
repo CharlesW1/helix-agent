@@ -606,15 +606,15 @@ async def list_jobs(company: int | None = None, min_score: int | None = None,
 @app.get("/api/jobs/status", dependencies=[Depends(require_auth)])
 async def jobs_status():
     _jobs_ready()
-    from core.jobs.matcher import SAFE_BACKENDS, _BACKENDS, PROMPT_VERSION, get_resume_hash
+    from core.jobs.matcher import SAFE_BACKENDS, _BACKENDS, PROMPT_VERSION, get_inputs_hash
     cfg = get_config()
     scheduled = _scheduler.get_job("job_monitor") if _scheduler else None
-    
-    current_hash = get_resume_hash(cfg.jobs.resume_path)
+
+    current_hash = get_inputs_hash(cfg.jobs.resume_path, cfg.jobs.preferences_path)
     stale_scores = 0
     if current_hash:
         stale_scores = await _job_store.count_stale_scores(current_hash, PROMPT_VERSION)
-    
+
     recent_runs = await _job_store.get_recent_runs(10)
     last_run = recent_runs[0] if recent_runs else None
 
@@ -642,23 +642,23 @@ async def put_jobs_settings(body: dict):
     from apscheduler.triggers.cron import CronTrigger
     from core.jobs.matcher import SAFE_BACKENDS
     cfg = get_config()
-    
+
     # Merge payload
     if "enabled" in body and not isinstance(body["enabled"], bool):
         raise HTTPException(422, "enabled must be a boolean")
     for key in ("schedule", "scorer_backend", "scorer_model", "resume_path"):
         if key in body and not isinstance(body[key], str):
             raise HTTPException(422, f"{key} must be a string")
-    for key in ("score_threshold", "max_scored_per_run"):
-        if key in body and isinstance(body[key], bool):
+    # Genuine ints only — bool is an int subclass, and int(...) would silently
+    # accept "55" or truncate 55.9 (0.5 would even disable near-misses).
+    for key in ("score_threshold", "max_scored_per_run", "near_miss_threshold"):
+        if key in body and type(body[key]) is not int:
             raise HTTPException(422, f"{key} must be an integer")
     schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
     enabled = bool(body.get("enabled", cfg.jobs.enabled))
-    try:
-        score_threshold = int(body.get("score_threshold", cfg.jobs.score_threshold))
-        max_scored_per_run = int(body.get("max_scored_per_run", cfg.jobs.max_scored_per_run))
-    except (TypeError, ValueError):
-        raise HTTPException(422, "score_threshold and max_scored_per_run must be integers")
+    score_threshold = body.get("score_threshold", cfg.jobs.score_threshold)
+    max_scored_per_run = body.get("max_scored_per_run", cfg.jobs.max_scored_per_run)
+    near_miss_threshold = body.get("near_miss_threshold", cfg.jobs.near_miss_threshold)
     scorer_backend = str(body.get("scorer_backend", cfg.jobs.scorer_backend)).strip()
     scorer_model = str(body.get("scorer_model", cfg.jobs.scorer_model)).strip()
     resume_path = str(body.get("resume_path", cfg.jobs.resume_path)).strip()
@@ -668,9 +668,12 @@ async def put_jobs_settings(body: dict):
         trigger = CronTrigger.from_crontab(schedule, timezone=cfg.timezone)
     except Exception as exc:
         raise HTTPException(422, f"Invalid cron expression: {exc}")
-    
+
     if not (0 <= score_threshold <= 100):
         raise HTTPException(422, "score_threshold must be between 0 and 100")
+    if near_miss_threshold != 0:
+        if not (0 < near_miss_threshold < score_threshold):
+            raise HTTPException(422, "near_miss_threshold must be 0 or strictly between 0 and score_threshold")
     if not (1 <= max_scored_per_run <= 500):
         raise HTTPException(422, "max_scored_per_run must be between 1 and 500")
     if scorer_backend not in SAFE_BACKENDS:
@@ -683,6 +686,7 @@ async def put_jobs_settings(body: dict):
     cfg.jobs.schedule = schedule
     cfg.jobs.enabled = enabled
     cfg.jobs.score_threshold = score_threshold
+    cfg.jobs.near_miss_threshold = near_miss_threshold
     cfg.jobs.max_scored_per_run = max_scored_per_run
     cfg.jobs.scorer_backend = scorer_backend
     cfg.jobs.scorer_model = scorer_model
@@ -766,16 +770,16 @@ async def set_job_state(job_id: int, body: dict):
 @app.post("/api/jobs/rescore", dependencies=[Depends(require_auth)])
 async def rescore_stale_jobs():
     _jobs_ready()
-    from core.jobs.matcher import PROMPT_VERSION, get_resume_hash
+    from core.jobs.matcher import PROMPT_VERSION, get_inputs_hash
     cfg = get_config()
-    current_hash = get_resume_hash(cfg.jobs.resume_path)
+    current_hash = get_inputs_hash(cfg.jobs.resume_path, cfg.jobs.preferences_path)
     if not current_hash:
         raise HTTPException(422, "Resume not found")
-    
+
     reset_count = await _job_store.reset_stale_scores(current_hash, PROMPT_VERSION)
     if reset_count > 0 and not _job_service.running:
         _job_service.start("manual")
-    
+
     return {"reset_count": reset_count}
 
 

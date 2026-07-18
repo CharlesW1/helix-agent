@@ -1293,6 +1293,12 @@
               </div>
 
               <div>
+                <label class="block text-sm text-slate-300 mb-1.5 font-medium">Near Miss Threshold</label>
+                <input type="number" x-model.number="jobsSettings.near_miss_threshold" class="input-base w-full px-3 py-2 text-sm">
+                <p class="text-xs text-slate-500 mt-1">Jobs scoring above this but below threshold will be sent as near-misses. Set to 0 to disable.</p>
+              </div>
+
+              <div>
                 <label class="block text-sm text-slate-300 mb-1.5 font-medium">Scorer Backend</label>
                 <select x-model="jobsSettings.scorer_backend" class="input-base w-full px-3 py-2 text-sm text-slate-300 cursor-pointer">
                   <template x-for="b in (jobsStatus?.safe_backends || [])" :key="b">
@@ -1523,7 +1529,7 @@ function helixApp() {
     jobs: [], jobsStatus: {}, jobsFilters: { minScore: 0, state: '', companyId: '' },
     jobsSort: { field: 'score', dir: 'desc' },
     companies: [], newCompany: { name: '', adapter: 'greenhouse', adapter_config: '{}' },
-    jobsSettings: { enabled: false, schedule: '', score_threshold: 70, scorer_backend: '', scorer_model: '' },
+    jobsSettings: { enabled: false, schedule: '', score_threshold: 70, near_miss_threshold: 0, scorer_backend: '', scorer_model: '' },
     jobsRunResult: null, jobsShowRuns: false,
     // Files
     fileTree: null,
@@ -1903,6 +1909,7 @@ function helixApp() {
           enabled: this.jobsSettings.enabled,
           schedule: this.jobsSettings.schedule,
           score_threshold: this.jobsSettings.score_threshold,
+          near_miss_threshold: this.jobsSettings.near_miss_threshold,
           scorer_backend: this.jobsSettings.scorer_backend,
           scorer_model: this.jobsSettings.scorer_model
         };

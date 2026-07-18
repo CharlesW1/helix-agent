@@ -142,11 +142,18 @@ def _copy_templates(workspace: Path):
     workspace.mkdir(parents=True, exist_ok=True)
     for item in TEMPLATE_DIR.iterdir():
         dest = workspace / item.name
-        if dest.exists():
-            continue
         if item.is_dir():
-            shutil.copytree(item, dest)
-        else:
+            # Merge per-file so new template files (e.g. jobs/preferences.md)
+            # reach existing workspaces; never overwrite a user's file.
+            for src in item.rglob("*"):
+                if src.is_dir():
+                    continue
+                target = dest / src.relative_to(item)
+                if target.exists():
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, target)
+        elif not dest.exists():
             shutil.copy2(item, dest)
 
 

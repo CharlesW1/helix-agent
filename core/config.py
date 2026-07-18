@@ -114,6 +114,8 @@ class JobsConfig(BaseModel):
     scorer_model: str = "claude-haiku-4-5"
     max_scored_per_run: int = 30
     resume_path: str = "~/.helix/workspace/jobs/resume.md"
+    preferences_path: str = "~/.helix/workspace/jobs/preferences.md"
+    near_miss_threshold: int = 55
 
 
 class CronJob(BaseModel):

@@ -52,6 +52,10 @@ MIGRATIONS = [
       finished_at TEXT,
       summary_json TEXT NOT NULL DEFAULT '{}'
     );
+    """,
+    # v3
+    """
+    ALTER TABLE jobs ADD COLUMN near_miss_notified_at TEXT;
     """
 ]
 
@@ -271,6 +275,42 @@ class JobStore:
         )
         await self._db.commit()
 
+    async def near_miss_candidates(
+        self, lower: int, upper: int, limit: int
+    ) -> tuple[list[dict], int]:
+        cur = await self._db.execute(
+            "SELECT COUNT(*) FROM jobs j JOIN scores s ON j.id = s.job_id "
+            "WHERE j.notified_at IS NULL AND j.near_miss_notified_at IS NULL "
+            "AND s.score >= ? AND s.score <= ? AND j.user_state = 'new' "
+            "AND j.closed_at IS NULL",
+            (lower, upper),
+        )
+        total = (await cur.fetchone())[0]
+        overflow = max(0, total - limit)
+
+        cur = await self._db.execute(
+            "SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
+            "JOIN scores s ON j.id = s.job_id "
+            "WHERE j.notified_at IS NULL AND j.near_miss_notified_at IS NULL "
+            "AND s.score >= ? AND s.score <= ? AND j.user_state = 'new' "
+            "AND j.closed_at IS NULL "
+            "ORDER BY s.score DESC, j.first_seen_at DESC LIMIT ?",
+            (lower, upper, limit),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows], overflow
+
+    async def mark_near_miss_notified(self, job_ids: list[int]) -> None:
+        if not job_ids:
+            return
+        now = _now()
+        marks = ",".join("?" * len(job_ids))
+        await self._db.execute(
+            f"UPDATE jobs SET near_miss_notified_at=? WHERE id IN ({marks})",
+            (now, *job_ids),
+        )
+        await self._db.commit()
+
     # ── Query / user state ───────────────────────────────────────────
 
     async def list_jobs(
@@ -295,7 +335,7 @@ class JobStore:
             clauses.append("s.score >= ?")
             params.append(min_score)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        
+
         params.extend([limit, offset])
         cur = await self._db.execute(
             f"SELECT j.*, s.score, s.rationale, s.missing_skills, s.model, "
@@ -417,7 +457,7 @@ class JobStore:
         cur = await self._db.execute(
             "SELECT COUNT(*) FROM scores s JOIN jobs j ON j.id = s.job_id "
             "WHERE j.closed_at IS NULL AND s.score IS NOT NULL "
-            "AND (s.resume_hash != ? OR s.prompt_version != ?)",
+            "AND (COALESCE(s.resume_hash, '') != ? OR COALESCE(s.prompt_version, '') != ?)",
             (resume_hash, prompt_version),
         )
         return (await cur.fetchone())[0]
@@ -428,7 +468,7 @@ class JobStore:
         cur = await self._db.execute(
             "UPDATE scores SET score=NULL, attempts=0, last_error=NULL "
             "WHERE score IS NOT NULL "
-            "AND (resume_hash != ? OR prompt_version != ?) "
+            "AND (COALESCE(resume_hash, '') != ? OR COALESCE(prompt_version, '') != ?) "
             "AND job_id IN (SELECT id FROM jobs WHERE closed_at IS NULL)",
             (resume_hash, prompt_version),
         )

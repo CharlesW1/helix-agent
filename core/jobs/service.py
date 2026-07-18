@@ -82,7 +82,8 @@ class JobMonitorService:
         jobs_cfg = cfg.jobs
         summary = {
             "started_at": _now(), "fetched": 0, "new_jobs": 0, "scored": 0,
-            "failed": 0, "matched_jobs": 0, "sent": 0, "errors": [], "warnings": [],
+            "failed": 0, "matched_jobs": 0, "sent": 0, "near_misses_sent": 0,
+            "errors": [], "warnings": [],
         }
         logger.info(f"Job monitor run started (source={source})")
         run_id = await self.store.create_run(source)
@@ -115,8 +116,14 @@ class JobMonitorService:
             await self._enrich_descriptions(client, enabled, summary)
 
         try:
-            resume_path = Path(jobs_cfg.resume_path).expanduser()
-            resume_text = await asyncio.to_thread(resume_path.read_text)
+            resume_text, prefs_text, combined_hash, warning = await asyncio.to_thread(
+                matcher.load_scorer_inputs, jobs_cfg.resume_path, jobs_cfg.preferences_path
+            )
+            if warning:
+                summary["warnings"].append(warning)
+                logger.warning(warning)
+            if resume_text is None:
+                raise OSError("Resume not found")
         except OSError as exc:
             message = f"Resume unavailable: {exc}"
             summary["errors"].append(message)
@@ -124,7 +131,9 @@ class JobMonitorService:
         else:
             try:
                 resolved_model = cfg.models.resolve(jobs_cfg.scorer_model) if jobs_cfg.scorer_backend == "claude" else jobs_cfg.scorer_model
-                score_result = await matcher.score_pending(self.store, jobs_cfg, resume_text, resolved_model)
+                score_result = await matcher.score_pending(
+                    self.store, jobs_cfg, resume_text, prefs_text, combined_hash, resolved_model
+                )
                 summary["scored"] = score_result["scored"]
                 summary["failed"] = score_result["failed"]
                 if summary["failed"]:
@@ -139,10 +148,11 @@ class JobMonitorService:
         confirmed_candidates = []
         try:
             sent_result = await digest.send_digest(
-                self.store, self._notifier, jobs_cfg.score_threshold
+                self.store, self._notifier, jobs_cfg.score_threshold, jobs_cfg.near_miss_threshold
             )
             summary["sent"] = sent_result["sent"]
             summary["matched_jobs"] = sent_result["jobs_sent"]
+            summary["near_misses_sent"] = sent_result.get("near_misses_sent", 0)
             confirmed_candidates = sent_result.get("confirmed_candidates", [])
             if sent_result.get("failed_chunks"):
                 message = f"Digest delivery failed for {sent_result['failed_chunks']} message(s)"

@@ -389,6 +389,8 @@ def make_jobs_cfg(**overrides):
         scorer_backend="claude",
         scorer_model="Claude Opus 4.6 (Thinking)",
         max_scored_per_run=30,
+        preferences_path="~/.helix/workspace/jobs/preferences.md",
+        near_miss_threshold=55,
     )
     for k, v in overrides.items():
         setattr(cfg, k, v)
@@ -410,7 +412,7 @@ async def test_score_pending_parses_and_saves(store):
     backend.preflight.return_value = None
     cfg = make_jobs_cfg(scorer_backend="claude", max_scored_per_run=30)
     with patch.object(matcher, "get_backend", return_value=backend):
-        out = await matcher.score_pending(store, cfg, "resume text")
+        out = await matcher.score_pending(store, cfg, "resume text", "", "hash1")
     assert out["scored"] == 2
     job = await store.get_job(ids[0])
     assert job["score"] == 88 and job["model"].startswith("claude:")
@@ -421,12 +423,12 @@ async def test_score_pending_respects_cap(store):
     cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
     await store.sync_jobs(cid, FetchResult([make_job(cid, f"r{i}") for i in range(5)], True, []))
     backend = AsyncMock()
-    backend.score_batch.side_effect = lambda model, resume, jobs: [
+    backend.score_batch.side_effect = lambda model, resume, jobs, prefs="": [
         {"job_id": j["id"], "score": 50, "rationale": "x", "missing_skills": ""} for j in jobs]
     backend.preflight.return_value = None
     cfg = make_jobs_cfg(max_scored_per_run=3)
     with patch.object(matcher, "get_backend", return_value=backend):
-        out = await matcher.score_pending(store, cfg, "resume")
+        out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
     assert out["scored"] == 3           # cap enforced; rest carry over
 
 
@@ -561,6 +563,8 @@ def make_cfg_with_jobs(**overrides):
     jobs = types.SimpleNamespace(
         resume_path="/definitely/missing/resume.md", score_threshold=70,
         scorer_backend="claude", scorer_model="test", max_scored_per_run=30,
+        preferences_path="~/.helix/workspace/jobs/preferences.md",
+        near_miss_threshold=55,
     )
     for key, value in overrides.items():
         setattr(jobs, key, value)
@@ -617,6 +621,7 @@ def test_jobs_config_defaults():
     assert cfg.jobs.score_threshold == 70
     assert cfg.jobs.scorer_backend == "claude"
     assert cfg.jobs.max_scored_per_run == 30
+    assert cfg.jobs.near_miss_threshold == 55
 
 @pytest.mark.asyncio
 async def test_get_backend_rejects_unsafe_backends():
@@ -636,7 +641,7 @@ async def test_empty_payload_is_incomplete(store):
     res = await ad.fetch({"slug": "test"}, client)
     assert res.complete is False
     assert len(res.warnings) == 1 and "empty payload" in res.warnings[0]
-    
+
     cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
     await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
     jobs_before = await store.list_jobs(include_closed=True)
@@ -674,7 +679,7 @@ async def test_omitted_batch_ids_fall_back_then_record_failure(store):
     ]
     cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test")
     with patch("core.jobs.matcher.get_backend", return_value=backend):
-        out = await matcher.score_pending(store, cfg, "resume")
+        out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
     assert out["scored"] == 1
     assert out["failed"] == 1
     j2 = await store.get_job(2)
@@ -709,7 +714,7 @@ async def test_store_runs_crud_and_pruning(store, monkeypatch):
 
     for _ in range(205):
         await store.record_skipped_run("scheduled")
-    
+
     runs = await store.get_recent_runs(300)
     assert len(runs) == 200
     assert runs[0]["status"] == "skipped"
@@ -717,14 +722,14 @@ async def test_store_runs_crud_and_pruning(store, monkeypatch):
 
     run_stale = await store.create_run("manual")
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp() + 86401
-    
+
     class MockDatetime(dt.datetime):
         @classmethod
         def now(cls, tz=None):
             return dt.datetime.fromtimestamp(now_ts, tz=tz)
-    
+
     monkeypatch.setattr("core.jobs.store.datetime", MockDatetime)
-    
+
     stale_runs = await store.get_recent_runs(10)
     stale = next(r for r in stale_runs if r["id"] == run_stale)
     assert stale["status"] == "failed"
@@ -743,7 +748,7 @@ async def test_service_run_status_derivation(store, monkeypatch, tmp_path):
     resume = tmp_path / "resume.md"
     resume.write_text("resume")
     service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)), AsyncMock())
-    
+
     with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
         with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "overflow": 0})):
             monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: FailAdapter())
@@ -853,7 +858,7 @@ async def test_health_alerting_transitions(store):
     await store.update_run(run4, "success", {})
     await service._send_health_alert(run4, "success", {})
     notifier.notify.reset_mock()
-    
+
     await store.record_skipped_run("scheduled")
     run5 = await store.create_run("manual")
     await store.update_run(run5, "failed", {"errors": ["e5"]})
@@ -866,19 +871,19 @@ async def test_health_alerting_transitions(store):
 async def test_service_concurrent_start_executes(store):
     import asyncio
     service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
-    
+
     async def slow_run(source):
         await asyncio.sleep(0) # yield
         return {"fetched": 0, "errors": [], "new_jobs": 0, "scored": 0, "failed": 0, "matched_jobs": 0, "sent": 0}
-        
+
     with patch.object(service, "_run", side_effect=slow_run):
         assert service.start("manual") is True
         assert service.start("manual") is False
-        
+
         assert await service.run(source="scheduled") is None
         runs = await store.get_recent_runs(1)
         assert runs[0]["status"] == "skipped"
-        
+
         await service._task
 
 # --- area 5: Rescore ---
@@ -887,11 +892,11 @@ async def test_stale_scores(store):
     cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
     await store.sync_jobs(cid, FetchResult([make_job(cid, "j1"), make_job(cid, "j2"), make_job(cid, "j3")], True, []))
     jobs = await store.list_jobs()
-    
+
     await store.save_score(jobs[0]["id"], 90, "a", "b", "m1", "v1", "hash1")
     await store.save_score(jobs[1]["id"], 80, "a", "b", "m1", "v1", "hash_old")
     await store.save_score(jobs[2]["id"], 70, "a", "b", "m1", "v_old", "hash1")
-    
+
     await store.mark_notified([jobs[1]["id"]])
 
     await store._db.execute("UPDATE jobs SET closed_at=? WHERE id=?", ("2023", jobs[2]["id"]))
@@ -899,13 +904,13 @@ async def test_stale_scores(store):
 
     assert await store.count_stale_scores("hash1", "v1") == 1
     assert await store.reset_stale_scores("hash1", "v1") == 1
-    
+
     unscored = await store.unscored_jobs(10)
     unscored_ids = [j["id"] for j in unscored]
     assert jobs[1]["id"] in unscored_ids
     assert jobs[0]["id"] not in unscored_ids
     assert jobs[2]["id"] not in unscored_ids
-    
+
     j2_db = await store.get_job(jobs[1]["id"])
     assert j2_db["notified_at"] is not None
 
@@ -918,23 +923,23 @@ async def test_digest_jobs_sent_matches_confirmed(store):
     jobs = await store.list_jobs()
     await store.save_score(jobs[0]["id"], 90, "a", "b", "m", "v", "h")
     await store.save_score(jobs[1]["id"], 85, "a", "b", "m", "v", "h")
-    
+
     class MockNotifier:
         async def notify(self, msg):
             assert f"#{jobs[0]['id']} " in msg or f"#{jobs[1]['id']} " in msg
             return True
-            
+
     res = await send_digest(store, MockNotifier(), threshold=70)
     assert res["jobs_sent"] == 2
-    
+
     await store.sync_jobs(cid, FetchResult([make_job(cid, "j3")], True, []))
     jobs = await store.list_jobs()
     j3 = next(j for j in jobs if j["external_id"] == "j3")
     await store.save_score(j3["id"], 95, "a", "b", "m", "v", "h")
-    
+
     class RejectNotifier:
         async def notify(self, msg): return False
-        
+
     res2 = await send_digest(store, RejectNotifier(), threshold=70)
     assert res2["jobs_sent"] == 0
 
@@ -1047,3 +1052,478 @@ async def test_google_fetch_details_blobless_fallback_and_errors():
     # Network failures propagate so the service records a per-job warning.
     with pytest.raises(RuntimeError, match="network"):
         await ad.fetch_details(job, RaisingClient())
+
+def test_load_scorer_inputs_combined_hash(tmp_path):
+    resume = tmp_path / "resume.md"
+    prefs = tmp_path / "prefs.md"
+    resume.write_text("my resume")
+    prefs.write_text("my prefs")
+
+    rt, pt, h1, w = matcher.load_scorer_inputs(str(resume), str(prefs))
+    assert rt == "my resume"
+    assert pt == "my prefs"
+    assert w is None
+
+    # Missing prefs shouldn't crash, just yield empty prefs and different hash
+    rt2, pt2, h2, w2 = matcher.load_scorer_inputs(str(resume), str(tmp_path / "missing.md"))
+    assert rt2 == "my resume"
+    assert pt2 == ""
+    assert w2 is None
+    assert h1 != h2
+
+    # Unreadable prefs yields empty prefs and a warning
+    prefs.chmod(0o000)
+    import os
+    if os.name != 'nt' and os.geteuid() != 0: # Skip on Windows or root where permissions behave differently
+        rt3, pt3, h3, w3 = matcher.load_scorer_inputs(str(resume), str(prefs))
+        assert pt3 == ""
+        assert w3 is not None
+        assert "unreadable" in w3.lower() or "permission" in w3.lower()
+    prefs.chmod(0o644)
+
+@pytest.mark.asyncio
+async def test_digest_near_miss_chunking(store, tmp_path):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    # Job 1: strong match (75), Job 2: near miss (65), Job 3: weak (50)
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1"), make_job(cid, "r2"), make_job(cid, "r3")], True, []))
+    jobs = await store.list_jobs(company_id=cid)
+
+    j1_id = next(j["id"] for j in jobs if j["external_id"] == "r1")
+    j2_id = next(j["id"] for j in jobs if j["external_id"] == "r2")
+    j3_id = next(j["id"] for j in jobs if j["external_id"] == "r3")
+
+    from core.jobs.digest import send_digest
+    await store.save_score(j1_id, 75, "r1", "", "claude", "v2", "hash1")
+    await store.save_score(j2_id, 65, "r2", "", "claude", "v2", "hash1")
+    await store.save_score(j3_id, 50, "r3", "", "claude", "v2", "hash1")
+
+    sent = []
+    class DummyNotifier:
+        async def notify(self, m):
+            sent.append(m)
+            return True
+        async def notify_channel(self, c, p, m): pass
+
+    res = await send_digest(store, DummyNotifier(), 70, 60)
+    assert res["sent"] == 1
+    assert len(sent) == 1
+    msg = sent[0]
+
+    assert "score 75" in msg
+    assert "Near misses (60" in msg
+    assert "score 65" in msg
+    assert "score 50" not in msg
+
+# ─── Amendment-12 matrix: preferences, hashing, prompt ───────────────────────
+
+def _write(p, text):
+    p.write_text(text)
+    return str(p)
+
+
+def test_build_user_message_preferences_section():
+    with_prefs = matcher.build_user_message("R", [], "no Singapore")
+    without = matcher.build_user_message("R", [], "")
+    assert "PREFERENCES:\nno Singapore" in with_prefs
+    assert "PREFERENCES" not in without
+    assert with_prefs.index("RESUME") < with_prefs.index("PREFERENCES") < with_prefs.index("JOBS")
+
+
+def test_system_prompt_dealbreaker_wording():
+    # Regression guard: the cap must stay tied to explicitly stated
+    # preferences; the model must not invent dealbreakers.
+    assert "explicitly stated preference" in matcher.SYSTEM_PROMPT
+    assert "do not infer unstated dealbreakers" in matcher.SYSTEM_PROMPT
+    assert "PREFERENCES" in matcher.SYSTEM_PROMPT
+
+
+def test_prefs_normalization_all_empty_variants_hash_identically(tmp_path):
+    import os
+    resume = _write(tmp_path / "resume.md", "my resume")
+    baseline = matcher.load_scorer_inputs(resume, str(tmp_path / "missing.md"))
+    assert baseline[1] == "" and baseline[3] is None
+
+    empty = matcher.load_scorer_inputs(resume, _write(tmp_path / "e.md", ""))
+    ws = matcher.load_scorer_inputs(resume, _write(tmp_path / "w.md", " \n\t \n"))
+    assert empty[1] == ws[1] == ""
+    assert empty[2] == ws[2] == baseline[2]
+    assert empty[3] is None and ws[3] is None   # no warning for missing/empty
+
+    bad_utf8 = tmp_path / "bad.md"
+    bad_utf8.write_bytes(b"\xff\xfe garbage \xff")
+    b = matcher.load_scorer_inputs(resume, str(bad_utf8))
+    assert b[1] == "" and b[2] == baseline[2]
+    assert b[3] is not None                     # present-but-unreadable warns
+
+    if os.name != "nt" and os.geteuid() != 0:
+        locked = _write(tmp_path / "locked.md", "secret")
+        os.chmod(locked, 0o000)
+        try:
+            l = matcher.load_scorer_inputs(resume, locked)
+            assert l[1] == "" and l[2] == baseline[2] and l[3] is not None
+        finally:
+            os.chmod(locked, 0o644)
+
+
+def test_prefs_truncated_before_hash_and_hash_sensitivity(tmp_path):
+    resume = _write(tmp_path / "resume.md", "my resume")
+    prefs = tmp_path / "prefs.md"
+
+    prefs.write_text("x" * 4000 + "TAIL-A")
+    h1 = matcher.load_scorer_inputs(resume, str(prefs))
+    prefs.write_text("x" * 4000 + "TAIL-B")
+    h2 = matcher.load_scorer_inputs(resume, str(prefs))
+    assert len(h1[1]) == 4000
+    assert h1[2] == h2[2]        # edits past the model-visible window: no re-stale
+
+    prefs.write_text("CHANGED" + "x" * 3993 + "TAIL-A")
+    h3 = matcher.load_scorer_inputs(resume, str(prefs))
+    assert h3[2] != h1[2]        # edits inside the window change the hash
+
+    resume2 = _write(tmp_path / "resume2.md", "different resume")
+    h4 = matcher.load_scorer_inputs(resume2, str(prefs))
+    assert h4[2] != h3[2]        # resume edits change the hash
+
+
+def test_get_inputs_hash_matches_load_and_score_path(tmp_path):
+    # get_inputs_hash (status + rescore endpoints) and load_scorer_inputs
+    # (service scoring path) must agree, or rescoring loops forever.
+    resume = _write(tmp_path / "resume.md", "my resume")
+    prefs = _write(tmp_path / "prefs.md", "my prefs")
+    assert matcher.get_inputs_hash(resume, prefs) == matcher.load_scorer_inputs(resume, prefs)[2]
+    assert matcher.get_inputs_hash(str(tmp_path / "no-resume.md"), prefs) is None
+
+
+@pytest.mark.asyncio
+async def test_stale_scores_legacy_null_metadata(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    jid = (await store.list_jobs())[0]["id"]
+    await store._db.execute(
+        "INSERT INTO scores (job_id, score, prompt_version, resume_hash) VALUES (?, 50, NULL, NULL)",
+        (jid,))
+    await store._db.commit()
+    assert await store.count_stale_scores("h", "v2") == 1
+    assert await store.reset_stale_scores("h", "v2") == 1
+    assert (await store.get_job(jid))["score"] is None
+
+
+# ─── Amendment-12 matrix: migrations ─────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_migration_fresh_db_reaches_v3(store):
+    cur = await store._db.execute("PRAGMA user_version")
+    assert (await cur.fetchone())[0] == 3
+    cur = await store._db.execute("SELECT near_miss_notified_at FROM jobs LIMIT 0")
+    assert cur is not None
+
+
+@pytest.mark.asyncio
+async def test_migration_v2_upgrades_to_v3_without_data_loss(tmp_path):
+    import sqlite3 as sq
+    from core.jobs.store import MIGRATIONS
+    path = tmp_path / "old.db"
+    con = sq.connect(path)
+    con.executescript(MIGRATIONS[0])
+    con.executescript(MIGRATIONS[1])
+    con.execute("INSERT INTO companies (name, adapter) VALUES ('A', 'greenhouse')")
+    con.execute("PRAGMA user_version = 2")
+    con.commit()
+    con.close()
+
+    s = JobStore(path)
+    await s.open()
+    try:
+        cur = await s._db.execute("PRAGMA user_version")
+        assert (await cur.fetchone())[0] == 3
+        await s._db.execute("SELECT near_miss_notified_at FROM jobs LIMIT 0")
+        assert [c["name"] for c in await s.list_companies()] == ["A"]
+    finally:
+        await s.close()
+
+
+# ─── Amendment-12 matrix: near-miss store queries ────────────────────────────
+
+async def _seed_scored(store, scores, prompt="v2", h="hash1"):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult(
+        [make_job(cid, f"r{i}") for i in range(len(scores))], True, []))
+    ids = [j["id"] for j in sorted(await store.list_jobs(), key=lambda j: j["id"])]
+    for jid, sc in zip(ids, scores):
+        await store.save_score(jid, sc, "r", "", "claude", prompt, h)
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_near_miss_band_boundaries_and_exclusions(store):
+    ids = await _seed_scored(store, [54, 55, 69, 70, 60, 60, 60])
+    await store.close_job(ids[4])
+    await store.set_user_state(ids[5], "dismissed")
+    await store.mark_notified([ids[6]])
+
+    rows, overflow = await store.near_miss_candidates(55, 69, 10)
+    got = {r["id"] for r in rows}
+    assert got == {ids[1], ids[2]}          # 54 out, 55/69 in, 70 above band
+    assert overflow == 0
+    strong, _ = await store.digest_candidates(70, 10)
+    assert {r["id"] for r in strong} == {ids[3]}
+
+
+@pytest.mark.asyncio
+async def test_near_miss_two_stamp_interplay(store):
+    ids = await _seed_scored(store, [65, 72])
+    await store.mark_near_miss_notified([ids[0]])
+    rows, _ = await store.near_miss_candidates(55, 69, 10)
+    assert rows == []                        # near-miss stamped once, never again
+
+    await store.save_score(ids[0], 75, "r", "", "claude", "v2", "hash1")
+    strong, _ = await store.digest_candidates(70, 10)
+    assert ids[0] in {r["id"] for r in strong}   # can still become a strong DM
+
+    await store.mark_notified([ids[1]])
+    await store.save_score(ids[1], 60, "r", "", "claude", "v2", "hash1")
+    rows, _ = await store.near_miss_candidates(55, 69, 10)
+    assert ids[1] not in {r["id"] for r in rows}  # strong-notified never re-DMs as near-miss
+
+
+@pytest.mark.asyncio
+async def test_near_miss_overflow_unstamped_and_resumes(store):
+    await _seed_scored(store, [60] * 12)
+
+    class OkNotifier:
+        async def notify(self, m): return True
+
+    from core.jobs import digest as digest_mod
+    res = await digest_mod.send_digest(store, OkNotifier(), 70, 55)
+    assert res["near_misses_sent"] == 10 and res["jobs_sent"] == 0
+    rows, overflow = await store.near_miss_candidates(55, 69, 10)
+    assert len(rows) == 2 and overflow == 0   # the two omitted stayed unstamped
+    res2 = await digest_mod.send_digest(store, OkNotifier(), 70, 55)
+    assert res2["near_misses_sent"] == 2
+
+
+# ─── Amendment-12 matrix: digest formatting and delivery ─────────────────────
+
+class _RecordingNotifier:
+    def __init__(self, fail_indexes=()):
+        self.sent, self._n, self._fail = [], 0, set(fail_indexes)
+
+    async def notify(self, message):
+        idx, self._n = self._n, self._n + 1
+        if idx in self._fail:
+            return False
+        self.sent.append(message)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_send_digest_near_miss_only(store):
+    ids = await _seed_scored(store, [60, 65])
+    n = _RecordingNotifier()
+    from core.jobs import digest as digest_mod
+    res = await digest_mod.send_digest(store, n, 70, 55)
+    assert res == {**res, "sent": 1, "jobs_sent": 0, "near_misses_sent": 2,
+                   "failed_chunks": 0, "confirmed_candidates": []}
+    assert len(n.sent) == 1
+    assert n.sent[0].startswith("Near misses (55–69):")
+    assert "new job match(es)" not in n.sent[0]
+    for jid in ids:
+        assert (await store.get_job(jid))["near_miss_notified_at"]
+
+
+@pytest.mark.asyncio
+async def test_send_digest_disabled_skips_query(store, monkeypatch):
+    await _seed_scored(store, [60, 65])
+    called = []
+
+    async def spy(*a, **k):
+        called.append(a)
+        return [], 0
+
+    monkeypatch.setattr(store, "near_miss_candidates", spy)
+    from core.jobs import digest as digest_mod
+    for nm_threshold in (0, 70, 80):   # disabled, ==, and > strong threshold
+        res = await digest_mod.send_digest(store, _RecordingNotifier(), 70, nm_threshold)
+        assert res["near_misses_sent"] == 0
+    assert called == []
+
+
+def test_build_chunks_both_overflow_footers():
+    from core.jobs.digest import _build_chunks
+    strong = [{"id": 1, "title": "T", "company_name": "A", "location": "L",
+               "score": 90, "rationale": "r", "url": "https://x/1"}]
+    near = [{"id": 2, "title": "T2", "company_name": "A", "location": "L", "score": 60}]
+    chunks = _build_chunks(strong, 3, near, 4, (55, 69))
+    text = "\n".join(c[0] for c in chunks)
+    assert "…and 3 more in the dashboard" in text
+    assert "…and 4 more" in text
+
+
+def test_near_miss_lines_bounded_with_absurd_fields():
+    from core.jobs.digest import MAX_MESSAGE_LENGTH, _build_chunks, _near_miss_block
+    near = [{"id": i, "title": "T" * 500, "company_name": "C" * 500,
+             "location": "L" * 500, "score": 60} for i in range(30)]
+    line = _near_miss_block(near[0])
+    assert len(line) < 200 and "…" in line
+    chunks = _build_chunks([], 0, near, 0, (55, 69))
+    assert all(len(c[0]) <= MAX_MESSAGE_LENGTH for c in chunks)
+    assert all(c[0].startswith("Near misses (55–69):") for c in chunks)
+
+
+def test_near_miss_header_never_orphaned_on_split():
+    from core.jobs.digest import MAX_MESSAGE_LENGTH, _build_chunks
+    # A strong chunk sized so the header fits but header+first row does not.
+    strong = [{"id": 1, "title": "T", "company_name": "A", "location": "L",
+               "score": 90, "rationale": "r" * 1810, "url": "https://x/1"}]
+    near = [{"id": 2, "title": "NearMissRole", "company_name": "A",
+             "location": "L", "score": 60}]
+    chunks = _build_chunks(strong, 0, near, 0, (55, 69))
+    for text, _s, n_ids in chunks:
+        lines = [l for l in text.splitlines() if l.strip()]
+        assert not lines[-1].startswith("Near misses (")   # never a bare trailing header
+        if n_ids:
+            assert "Near misses (55–69):\n#2 NearMissRole" in text
+
+
+@pytest.mark.asyncio
+async def test_mixed_partial_delivery_stamps_per_chunk(store):
+    ids = await _seed_scored(store, [90, 91, 60])
+    # Long rationales force each strong match into its own chunk.
+    for jid, sc in zip(ids[:2], (90, 91)):
+        await store.save_score(jid, sc, "x" * 1500, "", "claude", "v2", "hash1")
+
+    n = _RecordingNotifier(fail_indexes={1})   # second chunk fails
+    from core.jobs import digest as digest_mod
+    res = await digest_mod.send_digest(store, n, 70, 55)
+    assert res["failed_chunks"] == 1
+    stamped_strong = [jid for jid in ids[:2] if (await store.get_job(jid))["notified_at"]]
+    assert len(stamped_strong) == 1            # only the delivered chunk's job
+    near_stamped = (await store.get_job(ids[2]))["near_miss_notified_at"]
+    delivered_near = any("Near misses" in m for m in n.sent)
+    assert bool(near_stamped) == delivered_near  # stamp iff its chunk delivered
+
+
+# ─── Amendment-12 matrix: service summary + settings validation ──────────────
+
+@pytest.mark.asyncio
+async def test_service_persists_near_misses_sent_and_no_context_note(store, tmp_path, monkeypatch):
+    await store.upsert_company("A", "greenhouse", {"slug": "a"})
+
+    class OkAdapter:
+        async def fetch(self, cfg, client): return FetchResult([], True, [])
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: OkAdapter())
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+    notes = []
+
+    async def note(text): notes.append(text)
+
+    nm_only = {"sent": 1, "jobs_sent": 0, "failed_chunks": 0, "overflow": 0,
+               "near_misses_sent": 3, "confirmed_candidates": []}
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)),
+                                AsyncMock(), context_note=note)
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value=nm_only)):
+            await service.run("manual")
+    runs = await store.get_recent_runs(1)
+    assert json.loads(runs[0]["summary_json"])["near_misses_sent"] == 3
+    assert notes == []                          # context notes stay strong-only
+
+
+def _stub_cron_trigger(monkeypatch):
+    """test_helix.py leaves bare apscheduler stubs in sys.modules; give
+    put_jobs_settings a working CronTrigger regardless of suite order."""
+    import sys
+    mod = types.ModuleType("apscheduler.triggers.cron")
+
+    class CronTrigger:
+        @classmethod
+        def from_crontab(cls, expr, timezone=None):
+            if len(expr.split()) != 5:
+                raise ValueError(f"bad cron: {expr!r}")
+            return cls()
+
+    mod.CronTrigger = CronTrigger
+    monkeypatch.setitem(sys.modules, "apscheduler.triggers.cron", mod)
+
+
+def _settings_cfg(**overrides):
+    jobs = types.SimpleNamespace(
+        enabled=False, schedule="0 3 * * *", score_threshold=70,
+        near_miss_threshold=55, max_scored_per_run=30, scorer_backend="claude",
+        scorer_model="test", resume_path="/r.md",
+        preferences_path="/p.md")
+    for k, v in overrides.items():
+        setattr(jobs, k, v)
+    return types.SimpleNamespace(jobs=jobs, timezone="America/Los_Angeles")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    {"near_miss_threshold": "55"},      # numeric string
+    {"near_miss_threshold": 55.0},      # integral float
+    {"near_miss_threshold": 55.9},      # fractional float
+    {"near_miss_threshold": True},      # bool
+    {"near_miss_threshold": -5},        # negative
+    {"near_miss_threshold": 70},        # == score_threshold
+    {"near_miss_threshold": 80},        # > score_threshold
+    {"score_threshold": "70"},          # strictness applies to peers too
+    {"max_scored_per_run": 30.0},
+])
+async def test_put_jobs_settings_rejects_invalid(monkeypatch, body):
+    import web.app as webapp
+    from fastapi import HTTPException
+    _stub_cron_trigger(monkeypatch)
+    monkeypatch.setattr(webapp, "get_config", lambda: _settings_cfg())
+    monkeypatch.setattr(webapp, "save_config", lambda cfg: pytest.fail("must not save"))
+    with pytest.raises(HTTPException) as exc:
+        await webapp.put_jobs_settings(body)
+    assert exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cfg_over,body", [
+    ({}, {"near_miss_threshold": 0}),                        # 0 disables
+    ({"score_threshold": 0}, {"near_miss_threshold": 0,      # 0 valid even when
+                              "score_threshold": 0}),        # strong threshold is 0
+    ({}, {"near_miss_threshold": 69}),                       # top of the band
+    ({}, {}),                                                # partial update keeps merged state valid
+])
+async def test_put_jobs_settings_accepts_valid(monkeypatch, cfg_over, body):
+    import web.app as webapp
+    _stub_cron_trigger(monkeypatch)
+    monkeypatch.setattr(webapp, "_scheduler", None)
+    cfg = _settings_cfg(**cfg_over)
+    saved = []
+    monkeypatch.setattr(webapp, "get_config", lambda: cfg)
+    monkeypatch.setattr(webapp, "save_config", lambda c: saved.append(c))
+    monkeypatch.setattr(webapp, "jobs_status", AsyncMock(return_value={"next_run": None}))
+    await webapp.put_jobs_settings(body)
+    assert saved and saved[0].jobs.near_miss_threshold == body.get(
+        "near_miss_threshold", cfg.jobs.near_miss_threshold)
+
+
+# ─── Amendment-12 matrix: setup template seeding ─────────────────────────────
+
+def test_setup_seeds_preferences_template_without_overwrite(tmp_path):
+    import setup as setup_mod
+    ws = tmp_path / "workspace"
+    (ws / "jobs").mkdir(parents=True)
+    (ws / "jobs" / "resume.md").write_text("MY RESUME")
+
+    setup_mod._copy_templates(ws)
+    prefs = ws / "jobs" / "preferences.md"
+    assert prefs.exists() and "Dealbreakers" in prefs.read_text()
+    assert (ws / "jobs" / "resume.md").read_text() == "MY RESUME"
+
+    prefs.write_text("MY EDITS")
+    setup_mod._copy_templates(ws)
+    assert prefs.read_text() == "MY EDITS"      # re-runs never clobber
+
+
+def test_load_scorer_inputs_never_creates_prefs_file(tmp_path):
+    resume = _write(tmp_path / "resume.md", "r")
+    custom = tmp_path / "custom" / "prefs.md"
+    matcher.load_scorer_inputs(resume, str(custom))
+    assert not custom.exists() and not custom.parent.exists()
