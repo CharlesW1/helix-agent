@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Helix start script — runs in background, logs to ~/.helix/logs/helix.log
+# Helix start script — runs in background. Python's logging owns
+# ~/.helix/logs/helix.log; launcher stdout/stderr (uncaught tracebacks,
+# prints) goes to helix.out so log records aren't written twice.
 
 HELIX_DIR="$(cd "$(dirname "$0")" && pwd)"
-LOG_FILE="$HOME/.helix/logs/helix.log"
+OUT_FILE="$HOME/.helix/logs/helix.out"
 PID_FILE="$HOME/.helix/helix.pid"
 
 # Ensure user-local bin paths are in PATH (cron environments have a minimal PATH)
@@ -85,6 +87,6 @@ if [ -n "$DEP_ISSUES" ]; then
 fi
 
 # ── Launch ──────────────────────────────────────────────────────────────────────
-nohup env PYTHONUNBUFFERED=1 "$PYTHON" "$HELIX_DIR/main.py" >> "$LOG_FILE" 2>&1 &
+nohup env PYTHONUNBUFFERED=1 "$PYTHON" "$HELIX_DIR/main.py" >> "$OUT_FILE" 2>&1 &
 echo $! > "$PID_FILE"
 echo "Helix started (PID $(cat $PID_FILE))"
