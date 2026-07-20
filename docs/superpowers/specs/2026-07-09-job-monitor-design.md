@@ -75,12 +75,20 @@ docs/superpowers/runbooks/
   - `notified_at` is separate from `user_state` so threshold/resume changes
     can re-surface jobs that were never brought to the user's attention.
   - Adapters return `FetchResult(jobs, complete, warnings)` — `complete`
-    means the adapter saw the whole board. A job is marked closed
+    means the adapter saw the whole board. If an adapter skips malformed
+    entries, it must return `complete=False`. A job is marked closed
     (`closed_at`) only after **two consecutive successful and complete
     fetches** fail to include it (`misses` counter) — a transient outage,
-    empty response, or partial crawl must never mass-close jobs. Jobs from
-    inherently incomplete sources (e.g. first-page-only adapters) are never
-    auto-closed; the UI shows "last seen N days ago" instead.
+    empty response, or partial crawl must never mass-close jobs. A genuinely
+    empty ATS board returns `complete=False` and never auto-closes jobs. Jobs
+    from inherently incomplete sources are not closed by the main sync;
+    Google instead detail-checks jobs still under the enrichment threshold,
+    increments `misses` when the detail response reports closure, and closes
+    only on the second strike. Jobs above the enrichment threshold are not yet
+    covered by Google liveness checks (follow-up work).
+  - If a previously closed job reappears, its `closed_at` is cleared and its
+    score row is deleted so the normal pipeline rescores it. `notified_at` and
+    `user_state` persist.
 - **scores**: `job_id (UNIQUE), score (0–100), rationale, missing_skills,
   model, prompt_version, resume_hash, attempts, last_error, scored_at` —
   one current score per job, upserted on rescore; `resume_hash` +
@@ -122,7 +130,8 @@ on one asyncio loop, so no blocking HTTP or subprocess calls.
    location), no pagination, and returns `complete=False` — bounding volume
    (an unfiltered crawl would be ~3,500 postings) and staying within
    robots.txt. New postings surface on page 1 of a dated/filtered query;
-   closure tracking is disabled for this source (see data model). Every
+   main-sync closure tracking is disabled for this source; the bounded detail
+   checks described above provide two-strike closure detection. Every
    adapter normalizes to the same `Job` shape with nullable fields (e.g.
    Greenhouse list responses may lack reliable `posted_at`); the raw payload
    is preserved in `raw_json`. Descriptions are **stripped to plain text at

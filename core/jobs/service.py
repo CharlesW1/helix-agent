@@ -229,12 +229,18 @@ class JobMonitorService:
                 if not details:
                     continue
                 if details.get("closed"):
-                    await self.store.close_job(job_dict["id"])
-                    summary["closed"] = summary.get("closed", 0) + 1
-                    logger.info(
-                        f"Closed job #{job_dict['id']} ({job_dict['title'][:60]}) — "
-                        "source reports the posting no longer exists"
-                    )
+                    closed = await self.store.record_detail_miss(job_dict["id"])
+                    if closed:
+                        summary["closed"] = summary.get("closed", 0) + 1
+                        logger.info(
+                            f"Closed job #{job_dict['id']} ({job_dict['title'][:60]}) — "
+                            "source reports the posting no longer exists"
+                        )
+                    else:
+                        logger.info(
+                            f"Missed detail for job #{job_dict['id']} ({job_dict['title'][:60]}) — "
+                            "source reports the posting no longer exists (miss 1/2)"
+                        )
                 else:
                     await self.store.update_job_details(job_dict["id"], details)
             except Exception as exc:

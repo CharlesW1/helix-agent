@@ -163,10 +163,12 @@ class JobStore:
         seen_ids = [j.external_id for j in result.jobs]
         for j in result.jobs:
             cur = await self._db.execute(
-                "SELECT id FROM jobs WHERE company_id=? AND external_id=?",
+                "SELECT id, closed_at FROM jobs WHERE company_id=? AND external_id=?",
                 (company_id, j.external_id))
             row = await cur.fetchone()
             if row:
+                if row["closed_at"] is not None:
+                    await self._db.execute("DELETE FROM scores WHERE job_id=?", (row["id"],))
                 await self._db.execute(
                     "UPDATE jobs SET last_seen_at=?, misses=0, closed_at=NULL,"
                     " title=?, url=?, location=?, department=?, description=?, posted_at=?, raw_json=? WHERE id=?",
@@ -437,14 +439,28 @@ class JobStore:
     async def update_job_details(self, job_id: int, details: dict) -> None:
         fields = {k: v for k, v in details.items()
                   if k in ("title", "location", "description") and v}
-        if not fields:
-            return
+        fields["misses"] = 0
         set_clause = ", ".join(f"{k}=?" for k in fields)
         await self._db.execute(
             f"UPDATE jobs SET {set_clause} WHERE id=?",
             (*fields.values(), job_id),
         )
         await self._db.commit()
+
+    async def record_detail_miss(self, job_id: int) -> bool:
+        """Increment misses; close if >= 2. Returns True if closed."""
+        now = _now()
+        await self._db.execute(
+            "UPDATE jobs SET misses=misses+1 WHERE id=? AND closed_at IS NULL",
+            (job_id,),
+        )
+        cur = await self._db.execute(
+            "UPDATE jobs SET closed_at=? WHERE id=? AND closed_at IS NULL AND misses>=2",
+            (now, job_id),
+        )
+        closed = cur.rowcount > 0
+        await self._db.commit()
+        return closed
 
     async def close_job(self, job_id: int) -> None:
         await self._db.execute(
@@ -474,4 +490,3 @@ class JobStore:
         )
         await self._db.commit()
         return cur.rowcount
-

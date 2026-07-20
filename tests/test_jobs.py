@@ -281,6 +281,7 @@ async def test_greenhouse_adapter_skips_malformed_entries():
     payload_bad["jobs"].insert(1, {"title": "Ghost", "content": "no id"})
     ad = get_adapter("greenhouse")
     res = await ad.fetch({"slug": "discord"}, FakeClient(payload_bad))
+    assert res.complete is False
     assert len(res.jobs) == valid_count  # all original valid jobs still returned
     assert len(res.warnings) >= 1
     assert "skipped malformed entry" in res.warnings[0]
@@ -296,6 +297,7 @@ async def test_lever_adapter_skips_malformed_entries():
     payload_bad.insert(0, {"text": "Ghost", "description": "no id"})
     ad = get_adapter("lever")
     res = await ad.fetch({"slug": "mistral"}, FakeClient(payload_bad))
+    assert res.complete is False
     assert len(res.jobs) == valid_count
     assert len(res.warnings) >= 1
     assert "skipped malformed entry" in res.warnings[0]
@@ -313,6 +315,7 @@ async def test_ashby_adapter_skips_malformed_entries():
     payload_bad["jobs"].insert(0, {"title": "Ghost", "isListed": True})
     ad = get_adapter("ashby")
     res = await ad.fetch({"slug": "linear"}, FakeClient(payload_bad))
+    assert res.complete is False
     assert len(res.jobs) == len(listed)  # all original valid listed jobs still returned
     assert len(res.warnings) >= 1
     assert "skipped malformed entry" in res.warnings[0]
@@ -595,6 +598,45 @@ async def test_run_isolates_adapter_failures(store, monkeypatch, tmp_path):
     assert companies["Good"]["last_fetch_ok"] == 1
     assert summary["new_jobs"] == 1 and summary["errors"]
 
+@pytest.mark.asyncio
+async def test_fetch_exception_retains_job_state(store, monkeypatch, tmp_path):
+    cid = await store.upsert_company("Bad", "greenhouse", {"slug": "bad"})
+    await store.sync_jobs(cid, FetchResult(
+        [make_job(cid, "r1"), make_job(cid, "r2"), make_job(cid, "r3")],
+        True, [],
+    ))
+    jobs = {j["external_id"]: j for j in await store.list_jobs()}
+    await store.record_detail_miss(jobs["r2"]["id"])
+    await store.record_detail_miss(jobs["r3"]["id"])
+    await store.record_detail_miss(jobs["r3"]["id"])
+    before = {
+        j["external_id"]: (j["misses"], j["last_seen_at"], j["closed_at"])
+        for j in await store.list_jobs(include_closed=True)
+    }
+
+    async def fake_fetch(self, cfg, client):
+        raise RuntimeError("boom")
+
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+    monkeypatch.setattr("core.jobs.adapters.greenhouse.GreenhouseAdapter.fetch", fake_fetch)
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)), AsyncMock())
+
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "overflow": 0})):
+            await service.run()
+
+    after = {
+        j["external_id"]: (j["misses"], j["last_seen_at"], j["closed_at"])
+        for j in await store.list_jobs(include_closed=True)
+    }
+    assert after == before
+
+    company = (await store.list_companies())[0]
+    assert company["last_fetch_ok"] == 0
+    assert company["last_fetch_error"] == "Bad: boom"
+    assert company["consecutive_failures"] == 1
+
 
 @pytest.mark.asyncio
 async def test_run_rejects_concurrent(store):
@@ -697,6 +739,80 @@ async def test_list_jobs_pagination(store):
     # order is first_seen_at DESC, id DESC
     assert paginated[0]["id"] == 3
     assert paginated[1]["id"] == 2
+
+@pytest.mark.asyncio
+async def test_detail_miss_requires_two_strikes(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    jobs = await store.list_jobs()
+    job_id = jobs[0]["id"]
+
+    # Dead once -> open, misses=1
+    closed = await store.record_detail_miss(job_id)
+    assert closed is False
+    job = await store.get_job(job_id)
+    assert job["closed_at"] is None
+    assert job["misses"] == 1
+
+    # Dead then live -> reset, open
+    await store.update_job_details(job_id, {"title": "Updated"})
+    job = await store.get_job(job_id)
+    assert job["closed_at"] is None
+    assert job["misses"] == 0
+    assert job["title"] == "Updated"
+
+    # Dead twice -> closed
+    closed = await store.record_detail_miss(job_id)
+    assert closed is False
+    closed = await store.record_detail_miss(job_id)
+    assert closed is True
+    job = await store.get_job(job_id)
+    assert job["closed_at"] is not None
+    assert job["misses"] == 2
+
+@pytest.mark.asyncio
+async def test_reopen_deletes_score_but_retains_notified(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    jobs = await store.list_jobs()
+    job_id = jobs[0]["id"]
+    await store.save_score(job_id, 90, "fit", "", "agy", "v1", "h")
+    await store.mark_notified([job_id])
+    await store.set_user_state(job_id, "interested")
+
+    # Close it
+    await store.record_detail_miss(job_id)
+    await store.record_detail_miss(job_id)
+
+    # Reopen
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1", description="new desc")], True, []))
+
+    job = await store.get_job(job_id)
+    assert job["closed_at"] is None
+    assert job["score"] is None
+    assert job["notified_at"] is not None
+    assert job["user_state"] == "interested"
+    assert job["description"] == "new desc"
+    assert job_id in [j["id"] for j in await store.unscored_jobs(10)]
+    cur = await store._db.execute("SELECT 1 FROM scores WHERE job_id=?", (job_id,))
+    assert await cur.fetchone() is None
+
+@pytest.mark.asyncio
+async def test_routine_update_retains_score(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    jobs = await store.list_jobs()
+    job_id = jobs[0]["id"]
+    await store.save_score(job_id, 90, "fit", "", "agy", "v1", "h")
+
+    # Routine update
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1", description="new desc")], True, []))
+
+    job = await store.get_job(job_id)
+    assert job["closed_at"] is None
+    assert job["score"] == 90
+    assert job["description"] == "new desc"
+
 # --- area 1: Runs table ---
 @pytest.mark.asyncio
 async def test_store_runs_crud_and_pruning(store, monkeypatch):
@@ -975,20 +1091,63 @@ async def test_enrich_details_updates_and_closes(store, monkeypatch):
 
     assert "long" not in fetch_calls          # real descriptions skipped
     assert len(fetch_calls) == 10             # cap respected
-    assert summary["closed"] == 1
+    assert summary.get("closed", 0) == 0
     assert any("Enrichment failed" in w for w in summary["warnings"])
 
     all_jobs = await store.list_jobs(include_closed=True)
     by_ext = {j["external_id"]: j for j in all_jobs}
-    assert by_ext["short0"]["closed_at"] is not None      # closed despite score
+    assert by_ext["short0"]["closed_at"] is None
+    assert by_ext["short0"]["misses"] == 1
     assert by_ext["short8"]["description"] == "short"     # raise → untouched
     assert by_ext["short9"]["description"] == "short"     # None → untouched
     enriched = [j for j in all_jobs if j["description"].startswith("enriched_")]
     assert enriched and all(j["location"] == "Sunnyvale, CA, USA" for j in enriched)
+
+    summary = {"warnings": []}
+    await service._enrich_descriptions(
+        AsyncMock(), [{"id": 1, "adapter": "greenhouse"}], summary
+    )
+    assert summary["closed"] == 1
+    by_ext = {
+        j["external_id"]: j
+        for j in await store.list_jobs(include_closed=True)
+    }
+    assert by_ext["short0"]["closed_at"] is not None      # closed despite score
     # Closed job is excluded from scoring and digest selection
     assert by_ext["short0"]["id"] not in [j["id"] for j in await store.unscored_jobs(100)]
     cands, _ = await store.digest_candidates(0, 50)
     assert by_ext["short0"]["id"] not in [c["id"] for c in cands]
+
+
+@pytest.mark.asyncio
+async def test_enrich_details_dead_then_live_resets_misses(store, monkeypatch):
+    cid = await store.upsert_company("C", "greenhouse", {"slug": "c"})
+    await store.sync_jobs(
+        cid, FetchResult([make_job(cid, "short", description="short")], True, [])
+    )
+    responses = [
+        {"closed": True},
+        {"description": "live description", "title": "Still live"},
+    ]
+
+    class DetailAdapter:
+        async def fetch_details(self, job, client):
+            return responses.pop(0)
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: DetailAdapter())
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
+    companies = [{"id": cid, "adapter": "greenhouse"}]
+
+    await service._enrich_descriptions(AsyncMock(), companies, {"warnings": []})
+    job = (await store.list_jobs())[0]
+    assert job["misses"] == 1
+    assert job["closed_at"] is None
+
+    await service._enrich_descriptions(AsyncMock(), companies, {"warnings": []})
+    job = (await store.list_jobs())[0]
+    assert job["misses"] == 0
+    assert job["closed_at"] is None
+    assert job["description"] == "live description"
 
 
 @pytest.mark.asyncio
