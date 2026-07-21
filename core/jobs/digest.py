@@ -86,13 +86,15 @@ def _near_miss_block(candidate: dict) -> str:
     company = _truncate(candidate.get("company_name", "Unknown"), 40)
     title = _truncate(candidate.get("title", "Unknown Role"), 60)
     score = candidate.get("score", 0)
+    loc_val = candidate.get("location")
+    loc_str = f" · {_truncate(loc_val, 40)}" if loc_val and str(loc_val).strip() else ""
     # Real job-board URLs are short; an implausibly long one would let a single
     # row (which can start a fresh chunk unguarded) blow the 1900 budget, so
     # drop the link rather than emit a broken truncated one.
     url = candidate.get("url")
     if url and len(str(url)) > 300:
         url = None
-    return f"- {_mask_link(title, url)} · {company} · **{score}**"
+    return f"- {_mask_link(title, url)} · {company}{loc_str} · **{score}**"
 
 
 def _build_recap_message(picks: list[dict]) -> str | None:

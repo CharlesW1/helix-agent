@@ -2114,6 +2114,17 @@ def test_job_block_no_location():
     assert "-# A · match **0**" in block
     assert "No location specified" not in block
 
+def test_near_miss_block_includes_location():
+    from core.jobs.digest import _near_miss_block
+    row = _near_miss_block({"id": 1, "title": "SWE", "company_name": "Acme",
+                            "location": "Seattle, WA", "score": 66, "url": "http://x"})
+    assert row == "- [SWE](http://x) · Acme · Seattle, WA · **66**"
+    # Location omitted (not "No location specified") when blank.
+    blank = _near_miss_block({"id": 2, "title": "SWE", "company_name": "Acme",
+                              "location": "  ", "score": 61})
+    assert blank == "- SWE · Acme · **61**"
+    assert "No location" not in blank
+
 def test_job_block_multiline_rationale():
     from core.jobs.digest import _job_block
     cand = {"id": 1, "title": "SWE", "rationale": "line1\nline2\nline3"}
