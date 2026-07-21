@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -259,16 +260,21 @@ class JobMonitorService:
                 continue
             prev_status = run["status"]
             break
+            
+        unix = int(time.time())
         if status in ("partial", "failed") and prev_status == "success":
             errors_text = "\n".join(summary["errors"])[:500] or "(no error detail)"
-            if not await self._notifier.notify(f"⚠️ Job monitor run {status}:\n{errors_text}"):
+            quoted_errors = "\n".join(f"> {line}" for line in errors_text.split("\n"))
+            msg = f"## ⚠️ Job monitor — {status} run\n{quoted_errors}\n-# <t:{unix}:f>"
+            if not await self._notifier.notify(msg):
                 logger.warning("Failed to deliver job-monitor failure alert")
             if self._context_note:
                 first_err = (summary["errors"][0] if summary["errors"] else "unknown error")
                 if len(first_err) > 100: first_err = first_err[:99] + "…"
                 await self._context_note(f"[job monitor] run {status}: {first_err}")
         elif status == "success" and prev_status in ("partial", "failed"):
-            if not await self._notifier.notify("✅ Job monitor recovered — latest run succeeded."):
+            msg = f"## ✅ Job monitor recovered\n-# latest run succeeded"
+            if not await self._notifier.notify(msg):
                 logger.warning("Failed to deliver job-monitor recovery alert")
             if self._context_note:
                 await self._context_note(f"[job monitor] run {status}: recovered")

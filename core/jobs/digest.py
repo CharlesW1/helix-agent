@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import urllib.parse
+import re
+
 MAX_MESSAGE_LENGTH = 1900
 
 
@@ -14,36 +17,102 @@ def _truncate(text: object, limit: int) -> str:
     return value[: limit - 1] + "…"
 
 
+def _mask_link(text: str, url: object) -> str:
+    """Return a Discord masked link '[text](url)' when url is a valid http(s)
+    URL, else just the (escaped) text. Never emits a link that can break."""
+    url_str = str(url or "").strip()
+    valid_url = False
+    safe_url = ""
+    host = ""
+    
+    if url_str:
+        try:
+            parsed = urllib.parse.urlsplit(url_str)
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                valid_url = True
+                host = parsed.netloc
+                safe_url = urllib.parse.quote(url_str, safe="/:?#[]@!$&'*+,;=%~._-")
+                safe_url = safe_url.replace("(", "%28").replace(")", "%29").replace(" ", "%20")
+        except ValueError:
+            pass
+
+    text_str = str(text or "").strip()
+    if not text_str:
+        text_str = host if host else "link"
+        
+    text_str = text_str.replace("[", "(").replace("]", ")").replace("\\", "/")
+    text_str = re.sub(r"[\r\n]+", " ", text_str)
+
+    if valid_url:
+        return f"[{text_str}]({safe_url})"
+    return text_str
+
+
 def _job_block(candidate: dict) -> str:
     """Format one candidate within a safe upper bound for a Discord message."""
     company = _truncate(candidate.get("company_name", "Unknown"), 100)
-    location = _truncate(candidate.get("location") or "No location specified", 120)
+    loc_val = candidate.get("location")
+    loc_str = f" · {_truncate(loc_val, 120)}" if loc_val and str(loc_val).strip() else ""
+    score = candidate.get("score", 0)
+    job_id = candidate.get("id")
+    
+    subtext = f"-# {company}{loc_str} · match **{score}** · `#{job_id}`\n"
+    
     url = _truncate(candidate.get("url"), 500)
-    prefix = f"**#{candidate['id']} {{title}}** @ {company} ({location}) — score {candidate.get('score', 0)}\n"
-    title_limit = max(1, min(1500, MAX_MESSAGE_LENGTH - len(prefix) - len(url) - 2))
-    title = _truncate(candidate.get("title", "Unknown Role"), title_limit)
-    fixed = prefix.format(title=title)
-    rationale = _truncate(candidate.get("rationale"), MAX_MESSAGE_LENGTH - len(fixed) - len(url) - 1)
-    return f"{fixed}{rationale}\n{url}"
+    raw_title = candidate.get("title", "Unknown Role")
+    
+    chunk_overhead = 150
+    title_limit = max(1, min(1500, MAX_MESSAGE_LENGTH - chunk_overhead - len("## 🎯 \n") - len(subtext) - len(url) - 10))
+    title = _truncate(raw_title, title_limit)
+    
+    header = f"## 🎯 {_mask_link(title, url)}\n"
+    fixed = f"{header}{subtext}"
+    
+    raw_rationale = str(candidate.get("rationale") or "")
+    if not raw_rationale:
+        quoted_rationale = ""
+    else:
+        quoted_rationale = "\n".join(f"> {line}" for line in raw_rationale.split("\n"))
+        
+    budget = MAX_MESSAGE_LENGTH - chunk_overhead - len(fixed)
+    rationale = _truncate(quoted_rationale, budget)
+    
+    if rationale:
+        return f"{fixed}{rationale}"
+    return fixed.rstrip("\n")
+
 
 def _near_miss_block(candidate: dict) -> str:
     company = _truncate(candidate.get("company_name", "Unknown"), 40)
-    location = _truncate(candidate.get("location") or "No location specified", 40)
     title = _truncate(candidate.get("title", "Unknown Role"), 60)
-    return f"#{candidate['id']} {title} @ {company} ({location}) — score {candidate.get('score', 0)}"
+    score = candidate.get("score", 0)
+    # Real job-board URLs are short; an implausibly long one would let a single
+    # row (which can start a fresh chunk unguarded) blow the 1900 budget, so
+    # drop the link rather than emit a broken truncated one.
+    url = candidate.get("url")
+    if url and len(str(url)) > 300:
+        url = None
+    return f"- {_mask_link(title, url)} · {company} · **{score}**"
+
 
 def _build_recap_message(picks: list[dict]) -> str | None:
     if not picks:
         return None
-    lines = ["⭐ **Top recent picks:**"]
-    for pick in picks:
-        lines.append(_near_miss_block(pick))
+        
+    header = "### ⭐ Top recent picks"
+    footer = "-# Best still-open matches, newest first"
     
-    msg = "\n".join(lines)
-    if len(msg) > MAX_MESSAGE_LENGTH:
-        msg = msg[:MAX_MESSAGE_LENGTH - 1] + "…"
+    msg = header
+    
+    for pick in picks:
+        block = _near_miss_block(pick)
+        addition = f"\n{block}"
+        if len(msg) + len(addition) + len("\n" + footer) > MAX_MESSAGE_LENGTH:
+            break
+        msg += addition
+        
+    msg += f"\n{footer}"
     return msg
-
 
 
 def _build_chunks(
@@ -57,14 +126,18 @@ def _build_chunks(
     current_s_ids = []
     current_n_ids = []
 
-    header = f"📋 {len(strong)} new job match(es)" if strong else ""
-    footer = f"…and {strong_overflow} more in the dashboard" if strong_overflow else ""
+    strong_count = len(strong)
+    match_word = "match" if strong_count == 1 else "matches"
+    header = f"# 🎯 {strong_count} new job {match_word}" if strong else ""
+    footer = f"-# …and {strong_overflow} more in the dashboard" if strong_overflow else ""
 
     for index, candidate in enumerate(strong):
         if not current:
             current = header
         block = _job_block(candidate)
-        suffix = f"\n\n{footer}" if footer and index == len(strong) - 1 else ""
+        
+        is_last_strong = index == len(strong) - 1
+        suffix = f"\n\n{footer}" if footer and is_last_strong else ""
         addition = ("\n\n" if current else "") + block
 
         if current_s_ids and len(current) + len(addition) + len(suffix) > MAX_MESSAGE_LENGTH:
@@ -81,21 +154,21 @@ def _build_chunks(
 
     if near_miss:
         lower, upper = near_miss_bounds
-        nm_header = f"Near misses ({lower}–{upper}):"
-        nm_footer = f"…and {near_miss_overflow} more" if near_miss_overflow else ""
+        nm_header = f"### 📋 Near misses · {lower}–{upper}"
+        nm_footer = f"-# …and {near_miss_overflow} more" if near_miss_overflow else ""
 
-        # The header only ever appears attached to a row: with the first row
-        # in-line, and repeated at the top of any chunk a split opens with —
-        # a chunk must never end with a bare "Near misses:" header.
         header_pending = True
         for index, candidate in enumerate(near_miss):
             block = _near_miss_block(candidate)
+            
+            is_last_nm = index == len(near_miss) - 1
+            suffix = f"\n{nm_footer}" if nm_footer and is_last_nm else ""
+            
             if header_pending:
                 piece = f"{nm_header}\n{block}"
                 addition = f"\n\n{piece}" if current else piece
             else:
                 addition = "\n" + block
-            suffix = f"\n{nm_footer}" if nm_footer and index == len(near_miss) - 1 else ""
 
             if (current_s_ids or current_n_ids) and len(current) + len(addition) + len(suffix) > MAX_MESSAGE_LENGTH:
                 chunks.append((current, current_s_ids, current_n_ids))

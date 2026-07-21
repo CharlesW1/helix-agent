@@ -528,8 +528,8 @@ def test_build_messages_chunking():
     for m in msgs:
         assert len(m) <= 1900
 
-    assert "15 new job match(es)" in msgs[0]
-    assert "15 new job match(es)" not in msgs[1]
+    assert "# 🎯 15 new job matches" in msgs[0]
+    assert "# 🎯 15 new job matches" not in msgs[1]
 
     assert "5 more in the dashboard" in msgs[-1]
     assert "5 more in the dashboard" not in msgs[0]
@@ -578,7 +578,7 @@ async def test_send_digest_partial_failure():
             "id": i,
             "company_id": 10,
             "title": "A" * 1500,
-            "url": f"url{i}"
+            "url": f"http://example.com/url{i}"
         })
 
     class MockStore:
@@ -643,7 +643,8 @@ async def test_send_digest_recap_and_near_miss():
     assert store.near_notified == [1]
     
     recap_msg = notifier.notified_msgs[-1]
-    assert "⭐ **Top recent picks:**" in recap_msg
+    assert "### ⭐ Top recent picks" in recap_msg
+    assert "-# Best still-open matches, newest first" in recap_msg
     assert len(recap_msg) <= MAX_MESSAGE_LENGTH
 
 
@@ -1040,18 +1041,20 @@ async def test_context_note_partial_delivery_and_note_failure(store, tmp_path, m
     assert not any("session gone" in e for e in summary["errors"])
 
 
-# --- area 3: Health alerting ---
 @pytest.mark.asyncio
-async def test_health_alerting_transitions(store):
+@patch("core.jobs.service.time.time", return_value=1234567890)
+async def test_health_alerting_transitions(mock_time, store):
     notifier = AsyncMock()
     notifier.notify.return_value = True
     service = JobMonitorService(store, None, notifier)
 
     run1 = await store.create_run("manual")
-    await store.update_run(run1, "failed", {"errors": ["e1"]})
-    await service._send_health_alert(run1, "failed", {"errors": ["e1"]})
+    await store.update_run(run1, "failed", {"errors": ["e1", "e2"]})
+    await service._send_health_alert(run1, "failed", {"errors": ["e1", "e2"]})
     assert notifier.notify.call_count == 1
-    assert "Job monitor run failed" in notifier.notify.call_args[0][0]
+    assert "Job monitor — failed run" in notifier.notify.call_args[0][0]
+    assert "> e1\n> e2" in notifier.notify.call_args[0][0]
+    assert "<t:1234567890:f>" in notifier.notify.call_args[0][0]
     notifier.notify.reset_mock()
 
     run2 = await store.create_run("manual")
@@ -1076,7 +1079,7 @@ async def test_health_alerting_transitions(store):
     await store.update_run(run5, "failed", {"errors": ["e5"]})
     await service._send_health_alert(run5, "failed", {"errors": ["e5"]})
     assert notifier.notify.call_count == 1
-    assert "Job monitor run failed" in notifier.notify.call_args[0][0]
+    assert "Job monitor — failed run" in notifier.notify.call_args[0][0]
 
 # --- area 4: Atomic start ---
 @pytest.mark.asyncio
@@ -1138,7 +1141,7 @@ async def test_digest_jobs_sent_matches_confirmed(store):
 
     class MockNotifier:
         async def notify(self, msg):
-            assert f"#{jobs[0]['id']} " in msg or f"#{jobs[1]['id']} " in msg
+            assert f"`#{jobs[0]['id']}`" in msg and f"`#{jobs[1]['id']}`" in msg
             return True
 
     res = await send_digest(store, MockNotifier(), threshold=70)
@@ -1364,10 +1367,10 @@ async def test_digest_near_miss_chunking(store, tmp_path):
     assert len(sent) == 1
     msg = sent[0]
 
-    assert "score 75" in msg
-    assert "Near misses (60" in msg
-    assert "score 65" in msg
-    assert "score 50" not in msg
+    assert "match **75**" in msg
+    assert "### 📋 Near misses · 60–69" in msg
+    assert "**65**" in msg
+    assert "**50**" not in msg
 
 # ─── Amendment-12 matrix: preferences, hashing, prompt ───────────────────────
 
@@ -1580,8 +1583,8 @@ async def test_send_digest_near_miss_only(store):
     assert res == {**res, "sent": 1, "jobs_sent": 0, "near_misses_sent": 2,
                    "failed_chunks": 0, "confirmed_candidates": []}
     assert len(n.sent) == 1
-    assert n.sent[0].startswith("Near misses (55–69):")
-    assert "new job match(es)" not in n.sent[0]
+    assert n.sent[0].startswith("### 📋 Near misses · 55–69")
+    assert "new job match" not in n.sent[0]
     for jid in ids:
         assert (await store.get_job(jid))["near_miss_notified_at"]
 
@@ -1622,7 +1625,15 @@ def test_near_miss_lines_bounded_with_absurd_fields():
     assert len(line) < 200 and "…" in line
     chunks = _build_chunks([], 0, near, 0, (55, 69))
     assert all(len(c[0]) <= MAX_MESSAGE_LENGTH for c in chunks)
-    assert all(c[0].startswith("Near misses (55–69):") for c in chunks)
+    assert all(c[0].startswith("### 📋 Near misses · 55–69") for c in chunks)
+    # An implausibly long URL drops the link (no broken masked link) and keeps
+    # every emitted chunk within budget even when a row starts a fresh chunk.
+    long_url_near = [{"id": i, "title": "T", "company_name": "C", "score": 60,
+                      "url": "https://x/" + "u" * 4000} for i in range(3)]
+    lurl_line = _near_miss_block(long_url_near[0])
+    assert "https://x" not in lurl_line and "](" not in lurl_line
+    lurl_chunks = _build_chunks([], 0, long_url_near, 0, (55, 69))
+    assert all(len(c[0]) <= MAX_MESSAGE_LENGTH for c in lurl_chunks)
 
 
 def test_near_miss_header_never_orphaned_on_split():
@@ -1635,9 +1646,9 @@ def test_near_miss_header_never_orphaned_on_split():
     chunks = _build_chunks(strong, 0, near, 0, (55, 69))
     for text, _s, n_ids in chunks:
         lines = [l for l in text.splitlines() if l.strip()]
-        assert not lines[-1].startswith("Near misses (")   # never a bare trailing header
+        assert not lines[-1].startswith("### 📋 Near misses")   # never a bare trailing header
         if n_ids:
-            assert "Near misses (55–69):\n#2 NearMissRole" in text
+            assert "### 📋 Near misses · 55–69\n- NearMissRole" in text
 
 
 @pytest.mark.asyncio
@@ -2080,3 +2091,53 @@ async def test_rescore_floor_excludes_low_scores(store):
     await store.save_score(ids["hi"], 82, "r", "", "claude:m", "v2", "h")
     await store.save_score(ids["mid"], 30, "r", "", "claude:m", "v2", "h")
     assert await store.count_stale_scores("h", "v3", 0) == 3
+
+def test_mask_link_helper():
+    from core.jobs.digest import _mask_link
+    assert _mask_link("t(e)s t", "http://x") == "[t(e)s t](http://x)"
+    assert _mask_link("a[b]c\\d", "http://x") == "[a(b)c/d](http://x)"
+    assert _mask_link("link", "http://x?a=1&b=2%20") == "[link](http://x?a=1&b=2%20)"
+    assert _mask_link("title", None) == "title"
+    assert _mask_link("title", "ftp://host") == "title"
+    assert _mask_link("a]b", "http://x") == "[a)b](http://x)"
+
+def test_job_block_no_url():
+    from core.jobs.digest import _job_block
+    cand = {"id": 1, "title": "SWE", "company_name": "A"}
+    block = _job_block(cand)
+    assert block.startswith("## 🎯 SWE\n")
+
+def test_job_block_no_location():
+    from core.jobs.digest import _job_block
+    cand = {"id": 1, "title": "SWE", "company_name": "A", "location": "  "}
+    block = _job_block(cand)
+    assert "-# A · match **0**" in block
+    assert "No location specified" not in block
+
+def test_job_block_multiline_rationale():
+    from core.jobs.digest import _job_block
+    cand = {"id": 1, "title": "SWE", "rationale": "line1\nline2\nline3"}
+    block = _job_block(cand)
+    assert "> line1\n> line2\n> line3" in block
+
+def test_job_block_prefixes():
+    from core.jobs.digest import _job_block
+    cand = {"id": 1, "title": "SWE", "company_name": "A", "url": "http://x"}
+    block = _job_block(cand)
+    assert block.startswith("## 🎯 [SWE](http://x)\n-# A")
+
+def test_build_chunks_tall_blocks():
+    from core.jobs.digest import _build_chunks
+    cand2 = {"id": 1, "title": "SWE", "company_name": "A", "rationale": "r\n" * 500, "url": "http://x"}
+    chunks2 = _build_chunks([cand2, cand2], 0, [], 0, (0,0))
+    assert len(chunks2) == 2
+
+def test_recap_pathological_long_field():
+    from core.jobs.digest import _build_recap_message
+    long_title = "A" * 3000
+    long_url = "http://" + "x" * 3000
+    msg = _build_recap_message([{"id": 1, "title": long_title, "url": long_url, "company_name": "C"}])
+    assert msg is not None
+    assert len(msg) <= 1900
+    assert "-# Best still-open matches, newest first" in msg
+    assert "[" not in msg  # It skips the row completely
