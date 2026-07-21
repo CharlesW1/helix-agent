@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import urllib.parse
 import re
+from datetime import datetime
 
 MAX_MESSAGE_LENGTH = 1900
 
@@ -82,6 +83,20 @@ def _job_block(candidate: dict) -> str:
     return fixed.rstrip("\n")
 
 
+def _detected_suffix(candidate: dict) -> str:
+    """Discord relative timestamp ('· 2 days ago') for when the job was first
+    detected. Renders client-side per the viewer's locale; omitted (never
+    raises) when first_seen_at is missing or unparseable."""
+    raw = candidate.get("first_seen_at")
+    if not raw:
+        return ""
+    try:
+        ts = int(datetime.fromisoformat(str(raw)).timestamp())
+    except (ValueError, TypeError):
+        return ""
+    return f" · <t:{ts}:R>"
+
+
 def _near_miss_block(candidate: dict) -> str:
     company = _truncate(candidate.get("company_name", "Unknown"), 40)
     title = _truncate(candidate.get("title", "Unknown Role"), 60)
@@ -94,7 +109,7 @@ def _near_miss_block(candidate: dict) -> str:
     url = candidate.get("url")
     if url and len(str(url)) > 300:
         url = None
-    return f"- {_mask_link(title, url)} · {company}{loc_str} · **{score}**"
+    return f"- {_mask_link(title, url)} · {company}{loc_str} · **{score}**{_detected_suffix(candidate)}"
 
 
 def _build_recap_message(picks: list[dict]) -> str | None:

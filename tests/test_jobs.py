@@ -2125,6 +2125,19 @@ def test_near_miss_block_includes_location():
     assert blank == "- SWE · Acme · **61**"
     assert "No location" not in blank
 
+def test_near_miss_block_includes_detected_date():
+    from core.jobs.digest import _near_miss_block
+    from datetime import datetime, timezone
+    ts = int(datetime(2026, 7, 21, 19, 0, 0, tzinfo=timezone.utc).timestamp())
+    row = _near_miss_block({"id": 1, "title": "SWE", "company_name": "Acme",
+                            "location": "SF", "score": 66, "url": "http://x",
+                            "first_seen_at": "2026-07-21T19:00:00+00:00"})
+    assert row.endswith(f"**66** · <t:{ts}:R>")
+    # Missing / unparseable first_seen_at -> no date segment, no crash.
+    assert "<t:" not in _near_miss_block({"id": 2, "title": "X", "company_name": "A", "score": 60})
+    assert "<t:" not in _near_miss_block({"id": 3, "title": "X", "company_name": "A",
+                                          "score": 60, "first_seen_at": "not-a-date"})
+
 def test_job_block_multiline_rationale():
     from core.jobs.digest import _job_block
     cand = {"id": 1, "title": "SWE", "rationale": "line1\nline2\nline3"}
