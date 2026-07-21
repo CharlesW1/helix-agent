@@ -613,7 +613,8 @@ async def jobs_status():
     current_hash = get_inputs_hash(cfg.jobs.resume_path, cfg.jobs.preferences_path)
     stale_scores = 0
     if current_hash:
-        stale_scores = await _job_store.count_stale_scores(current_hash, PROMPT_VERSION)
+        stale_scores = await _job_store.count_stale_scores(
+            current_hash, PROMPT_VERSION, cfg.jobs.rescore_min_score)
 
     recent_runs = await _job_store.get_recent_runs(10)
     last_run = recent_runs[0] if recent_runs else None
@@ -623,7 +624,7 @@ async def jobs_status():
             "last_run": last_run, "running": _job_service.running,
             "recent_runs": recent_runs, "stale_scores": stale_scores,
             "companies": await _job_store.list_companies(),
-            "unscored": len(await _job_store.unscored_jobs(10000)),
+            "unscored": len(await _job_store.unscored_jobs(10000, us_only=cfg.jobs.us_only)),
             "safe_backends": sorted(SAFE_BACKENDS),
             "blocked_backends": sorted(set(_BACKENDS) - SAFE_BACKENDS)}
 
@@ -646,12 +647,15 @@ async def put_jobs_settings(body: dict):
     # Merge payload
     if "enabled" in body and not isinstance(body["enabled"], bool):
         raise HTTPException(422, "enabled must be a boolean")
+    if "us_only" in body and not isinstance(body["us_only"], bool):
+        raise HTTPException(422, "us_only must be a boolean")
     for key in ("schedule", "scorer_backend", "scorer_model", "resume_path"):
         if key in body and not isinstance(body[key], str):
             raise HTTPException(422, f"{key} must be a string")
     # Genuine ints only — bool is an int subclass, and int(...) would silently
     # accept "55" or truncate 55.9 (0.5 would even disable near-misses).
-    for key in ("score_threshold", "max_scored_per_run", "near_miss_threshold"):
+    for key in ("score_threshold", "max_scored_per_run", "near_miss_threshold",
+                "scorer_concurrency", "rescore_min_score"):
         if key in body and type(body[key]) is not int:
             raise HTTPException(422, f"{key} must be an integer")
     schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
@@ -659,6 +663,9 @@ async def put_jobs_settings(body: dict):
     score_threshold = body.get("score_threshold", cfg.jobs.score_threshold)
     max_scored_per_run = body.get("max_scored_per_run", cfg.jobs.max_scored_per_run)
     near_miss_threshold = body.get("near_miss_threshold", cfg.jobs.near_miss_threshold)
+    scorer_concurrency = body.get("scorer_concurrency", getattr(cfg.jobs, "scorer_concurrency", 3))
+    us_only = bool(body.get("us_only", cfg.jobs.us_only))
+    rescore_min_score = body.get("rescore_min_score", cfg.jobs.rescore_min_score)
     scorer_backend = str(body.get("scorer_backend", cfg.jobs.scorer_backend)).strip()
     scorer_model = str(body.get("scorer_model", cfg.jobs.scorer_model)).strip()
     resume_path = str(body.get("resume_path", cfg.jobs.resume_path)).strip()
@@ -676,6 +683,10 @@ async def put_jobs_settings(body: dict):
             raise HTTPException(422, "near_miss_threshold must be 0 or strictly between 0 and score_threshold")
     if not (1 <= max_scored_per_run <= 500):
         raise HTTPException(422, "max_scored_per_run must be between 1 and 500")
+    if not (1 <= scorer_concurrency <= 10):
+        raise HTTPException(422, "scorer_concurrency must be between 1 and 10")
+    if not (0 <= rescore_min_score <= 100):
+        raise HTTPException(422, "rescore_min_score must be between 0 and 100")
     if scorer_backend not in SAFE_BACKENDS:
         raise HTTPException(422, f"scorer_backend must be one of {sorted(SAFE_BACKENDS)}")
     if not scorer_model:
@@ -687,6 +698,9 @@ async def put_jobs_settings(body: dict):
     cfg.jobs.enabled = enabled
     cfg.jobs.score_threshold = score_threshold
     cfg.jobs.near_miss_threshold = near_miss_threshold
+    cfg.jobs.scorer_concurrency = scorer_concurrency
+    cfg.jobs.us_only = us_only
+    cfg.jobs.rescore_min_score = rescore_min_score
     cfg.jobs.max_scored_per_run = max_scored_per_run
     cfg.jobs.scorer_backend = scorer_backend
     cfg.jobs.scorer_model = scorer_model
@@ -776,7 +790,8 @@ async def rescore_stale_jobs():
     if not current_hash:
         raise HTTPException(422, "Resume not found")
 
-    reset_count = await _job_store.reset_stale_scores(current_hash, PROMPT_VERSION)
+    reset_count = await _job_store.reset_stale_scores(
+        current_hash, PROMPT_VERSION, cfg.jobs.rescore_min_score)
     if reset_count > 0 and not _job_service.running:
         _job_service.start("manual")
 

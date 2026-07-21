@@ -6,6 +6,8 @@ from pathlib import Path
 
 import aiosqlite
 
+from core.jobs.location import is_us_location
+
 _COMPANY_UPDATABLE_COLUMNS: frozenset[str] = frozenset(
     {"name", "adapter", "adapter_config", "enabled"}
 )
@@ -194,16 +196,24 @@ class JobStore:
 
     # ── Scoring ──────────────────────────────────────────────────────
 
-    async def unscored_jobs(self, limit: int) -> list[dict]:
-        cur = await self._db.execute(
+    async def unscored_jobs(self, limit: int, us_only: bool = False) -> list[dict]:
+        # When us_only, the US heuristic can't run in SQL, so fetch the full
+        # candidate set ordered, filter in Python (non-US jobs stay ingested
+        # but are never selected for scoring), then slice to `limit`. The pool
+        # is bounded by total open jobs, so fetching all is cheap.
+        sql = (
             "SELECT j.* FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
             "WHERE j.closed_at IS NULL "
             "AND (s.job_id IS NULL OR (s.score IS NULL AND s.attempts < 3)) "
-            "ORDER BY j.first_seen_at DESC LIMIT ?",
-            (limit,),
+            "ORDER BY j.first_seen_at DESC"
         )
-        rows = await cur.fetchall()
-        return [dict(r) for r in rows]
+        if not us_only:
+            cur = await self._db.execute(sql + " LIMIT ?", (limit,))
+            return [dict(r) for r in await cur.fetchall()]
+        cur = await self._db.execute(sql)
+        rows = [dict(r) for r in await cur.fetchall()]
+        eligible = [r for r in rows if is_us_location(r.get("location"))]
+        return eligible[:limit]
 
     async def save_score(
         self,
@@ -469,24 +479,28 @@ class JobStore:
         )
         await self._db.commit()
 
-    async def count_stale_scores(self, resume_hash: str, prompt_version: str) -> int:
+    async def count_stale_scores(self, resume_hash: str, prompt_version: str,
+                                 min_score: int = 0) -> int:
         cur = await self._db.execute(
             "SELECT COUNT(*) FROM scores s JOIN jobs j ON j.id = s.job_id "
-            "WHERE j.closed_at IS NULL AND s.score IS NOT NULL "
+            "WHERE j.closed_at IS NULL AND s.score IS NOT NULL AND s.score >= ? "
             "AND (COALESCE(s.resume_hash, '') != ? OR COALESCE(s.prompt_version, '') != ?)",
-            (resume_hash, prompt_version),
+            (min_score, resume_hash, prompt_version),
         )
         return (await cur.fetchone())[0]
 
-    async def reset_stale_scores(self, resume_hash: str, prompt_version: str) -> int:
+    async def reset_stale_scores(self, resume_hash: str, prompt_version: str,
+                                 min_score: int = 0) -> int:
         """Clear stale scores so the rows re-enter the unscored pipeline
-        (score IS NULL AND attempts < 3) on the next run."""
+        (score IS NULL AND attempts < 3) on the next run. Scores below
+        `min_score` are left as-is (never re-queued) to avoid spending budget
+        re-scoring clearly-dead jobs."""
         cur = await self._db.execute(
             "UPDATE scores SET score=NULL, attempts=0, last_error=NULL "
-            "WHERE score IS NOT NULL "
+            "WHERE score IS NOT NULL AND score >= ? "
             "AND (COALESCE(resume_hash, '') != ? OR COALESCE(prompt_version, '') != ?) "
             "AND job_id IN (SELECT id FROM jobs WHERE closed_at IS NULL)",
-            (resume_hash, prompt_version),
+            (min_score, resume_hash, prompt_version),
         )
         await self._db.commit()
         return cur.rowcount

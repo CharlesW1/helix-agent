@@ -136,6 +136,7 @@ class JobMonitorService:
                 )
                 summary["scored"] = score_result["scored"]
                 summary["failed"] = score_result["failed"]
+                summary["errors"].extend(score_result.get("errors", []))
                 if summary["failed"]:
                     message = f"Scoring failed for {summary['failed']} job(s)"
                     summary["errors"].append(message)

@@ -12,8 +12,8 @@ from pathlib import Path
 from core import cli_backend
 
 logger = logging.getLogger("helix.jobs.matcher")
-PROMPT_VERSION = "v2"
-BATCH_CHAR_BUDGET = 12_000
+PROMPT_VERSION = "v3"
+JD_MAX_CHARS = 24_000
 
 def load_scorer_inputs(resume_path: str, preferences_path: str) -> tuple[str | None, str, str | None, str | None]:
     resume_text = None
@@ -67,7 +67,7 @@ def build_user_message(resume_text: str, jobs: list[dict], preferences_text: str
     for j in jobs:
         parts.append(json.dumps({"job_id": j["id"], "title": j["title"],
                                  "location": j.get("location"),
-                                 "description": (j.get("description") or "")[:4000]}))
+                                 "description": (j.get("description") or "")[:JD_MAX_CHARS]}))
     return "\n".join(parts)
 
 
@@ -161,42 +161,55 @@ async def score_pending(store, cfg, resume_text: str, preferences_text: str, com
     backend = get_backend(cfg.scorer_backend)
     await backend.preflight(resolved_model)
     resume_hash = combined_hash
-    pending = await store.unscored_jobs(cfg.max_scored_per_run)
+    pending = await store.unscored_jobs(cfg.max_scored_per_run,
+                                        us_only=getattr(cfg, "us_only", False))
     scored = failed = 0
-    batch, size = [], 0
-    batches = []
-    for j in pending:
-        jlen = len(j.get("description") or "") + 200
-        if batch and size + jlen > BATCH_CHAR_BUDGET:
-            batches.append(batch); batch, size = [], 0
-        batch.append(j); size += jlen
-    if batch:
-        batches.append(batch)
-    for batch in batches:
-        items = await backend.score_batch(resolved_model, resume_text, batch, preferences_text)
-        if items is None:   # batch parse failure -> per-job fallback
-            items = []
-
-        by_id = {i["job_id"]: i for i in items}
-        for j in batch:
-            item = by_id.get(j["id"])
-            if not item:
-                # Omitted from batch (or batch parse failed) -> fallback to single score
-                single = await backend.score_batch(resolved_model, resume_text, [j], preferences_text)
-                if single:
-                    item = single[0]
-                    items.append(item)
-                    by_id[item["job_id"]] = item
-                else:
-                    await store.record_score_failure(j["id"], "unparseable scorer output")
-                    failed += 1
-
-        for j in batch:
-            item = by_id.get(j["id"])
-            if item:
+    wave_size = getattr(cfg, "scorer_concurrency", 3)
+    
+    for i in range(0, len(pending), wave_size):
+        wave = pending[i : i + wave_size]
+        
+        results = await asyncio.gather(
+            *[backend.score_batch(resolved_model, resume_text, [j], preferences_text)
+              for j in wave],
+            return_exceptions=True,
+        )
+        
+        hard_failures = [res for res in results if isinstance(res, Exception)]
+        
+        if hard_failures:
+            for j, res in zip(wave, results):
+                if isinstance(res, list):
+                    item = next((i for i in res if i.get("job_id") == j["id"]), None)
+                    if item:
+                        await store.save_score(j["id"], item["score"], item.get("rationale", ""),
+                                               item.get("missing_skills", ""),
+                                               f"{cfg.scorer_backend}:{resolved_model}",
+                                               PROMPT_VERSION, resume_hash)
+                        scored += 1
+            return {"scored": scored, "failed": failed, "errors": [str(hard_failures[0])]}
+            
+        for j, res in zip(wave, results):
+            item = None
+            if isinstance(res, list):
+                item = next((i for i in res if i.get("job_id") == j["id"]), None)
+            
+            if item is None:
+                try:
+                    retry_res = await backend.score_batch(resolved_model, resume_text, [j], preferences_text)
+                    if isinstance(retry_res, list):
+                        item = next((i for i in retry_res if i.get("job_id") == j["id"]), None)
+                except Exception as e:
+                    return {"scored": scored, "failed": failed, "errors": [str(e)]}
+            
+            if item is None:
+                await store.record_score_failure(j["id"], "unparseable scorer output")
+                failed += 1
+            else:
                 await store.save_score(j["id"], item["score"], item.get("rationale", ""),
                                        item.get("missing_skills", ""),
                                        f"{cfg.scorer_backend}:{resolved_model}",
                                        PROMPT_VERSION, resume_hash)
                 scored += 1
+
     return {"scored": scored, "failed": failed}

@@ -147,10 +147,18 @@ async def call_claude_text_only(model_id: str, system: str, user_message: str, t
         env=_build_env(),
     )
 
-    stdout, stderr = await asyncio.wait_for(
-        proc.communicate(input=user_message.encode("utf-8")),
-        timeout=timeout,
-    )
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(input=user_message.encode("utf-8")),
+            timeout=timeout,
+        )
+    except (TimeoutError, asyncio.CancelledError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        await proc.wait()
+        raise
 
     if proc.returncode != 0:
         err = stderr.decode("utf-8", errors="replace")

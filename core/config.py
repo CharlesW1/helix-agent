@@ -116,6 +116,9 @@ class JobsConfig(BaseModel):
     resume_path: str = "~/.helix/workspace/jobs/resume.md"
     preferences_path: str = "~/.helix/workspace/jobs/preferences.md"
     near_miss_threshold: int = 55
+    scorer_concurrency: int = 3
+    us_only: bool = True
+    rescore_min_score: int = 30
 
 
 class CronJob(BaseModel):

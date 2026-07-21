@@ -402,21 +402,25 @@ def make_jobs_cfg(**overrides):
 
 @pytest.mark.asyncio
 async def test_score_pending_parses_and_saves(store):
+    # test scoring pending with wave semantics
     cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
-    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1"), make_job(cid, "r2")], True, []))
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1"), make_job(cid, "r2"), make_job(cid, "r3")], True, []))
     ids = [j["id"] for j in await store.list_jobs()]
-    reply = json.dumps([
-        {"job_id": ids[0], "score": 88, "rationale": "strong", "missing_skills": ""},
-        {"job_id": ids[1], "score": 30, "rationale": "weak", "missing_skills": "go"},
-    ])
+    
     backend = AsyncMock()
     backend.name = "claude"
-    backend.score_batch.return_value = json.loads(reply)
     backend.preflight.return_value = None
-    cfg = make_jobs_cfg(scorer_backend="claude", max_scored_per_run=30)
+    
+    # Each call to score_batch gets a single job
+    def mock_score_batch(model, resume, jobs, prefs=""):
+        return [{"job_id": jobs[0]["id"], "score": 88, "rationale": "strong", "missing_skills": ""}]
+    backend.score_batch.side_effect = mock_score_batch
+
+    cfg = make_jobs_cfg(scorer_backend="claude", max_scored_per_run=30, scorer_concurrency=3)
     with patch.object(matcher, "get_backend", return_value=backend):
         out = await matcher.score_pending(store, cfg, "resume text", "", "hash1")
-    assert out["scored"] == 2
+    assert out["scored"] == 3
+    assert backend.score_batch.call_count == 3
     job = await store.get_job(ids[0])
     assert job["score"] == 88 and job["model"].startswith("claude:")
 
@@ -427,12 +431,13 @@ async def test_score_pending_respects_cap(store):
     await store.sync_jobs(cid, FetchResult([make_job(cid, f"r{i}") for i in range(5)], True, []))
     backend = AsyncMock()
     backend.score_batch.side_effect = lambda model, resume, jobs, prefs="": [
-        {"job_id": j["id"], "score": 50, "rationale": "x", "missing_skills": ""} for j in jobs]
+        {"job_id": jobs[0]["id"], "score": 50, "rationale": "x", "missing_skills": ""}]
     backend.preflight.return_value = None
-    cfg = make_jobs_cfg(max_scored_per_run=3)
+    cfg = make_jobs_cfg(max_scored_per_run=3, scorer_concurrency=3)
     with patch.object(matcher, "get_backend", return_value=backend):
         out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
     assert out["scored"] == 3           # cap enforced; rest carry over
+    assert backend.score_batch.call_count == 3
 
 
 def test_parse_scores_rejects_garbage():
@@ -708,26 +713,31 @@ async def test_sync_refreshes_description_on_reappearance(store):
     assert jobs[0]["raw_json"] == '{"new": true}'
 
 @pytest.mark.asyncio
-async def test_omitted_batch_ids_fall_back_then_record_failure(store):
+async def test_wrong_id_singleton_rejected_and_soft_retried(store):
     cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
-    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1"), make_job(cid, "r2")], True, []))
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    jobs = await store.list_jobs()
+    job_id = jobs[0]["id"]
+    
     backend = AsyncMock()
     backend.name = "claude"
     backend.preflight.return_value = None
-    # batch scores r1 but omits r2. fallback for r2 also returns empty
+    # First returns wrong ID, second retry returns wrong ID again
     backend.score_batch.side_effect = [
-        [{"job_id": 1, "score": 90}], # batch result (r1 is id 1)
-        []                            # single fallback for r2 (id 2) returns empty
+        [{"job_id": 9999, "score": 90}],
+        [{"job_id": 8888, "score": 90}]
     ]
-    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test")
+    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test", scorer_concurrency=1)
     with patch("core.jobs.matcher.get_backend", return_value=backend):
         out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
-    assert out["scored"] == 1
+    
+    assert out["scored"] == 0
     assert out["failed"] == 1
-    j2 = await store.get_job(2)
-    assert j2["score"] is None
-    assert j2["attempts"] == 1
-    assert j2["last_error"] == "unparseable scorer output"
+    assert backend.score_batch.call_count == 2
+    j = await store.get_job(job_id)
+    assert j["score"] is None
+    assert j["attempts"] == 1
+    assert j["last_error"] == "unparseable scorer output"
 
 @pytest.mark.asyncio
 async def test_list_jobs_pagination(store):
@@ -1612,7 +1622,8 @@ def _settings_cfg(**overrides):
         enabled=False, schedule="0 3 * * *", score_threshold=70,
         near_miss_threshold=55, max_scored_per_run=30, scorer_backend="claude",
         scorer_model="test", resume_path="/r.md",
-        preferences_path="/p.md")
+        preferences_path="/p.md", scorer_concurrency=3,
+        us_only=True, rescore_min_score=30)
     for k, v in overrides.items():
         setattr(jobs, k, v)
     return types.SimpleNamespace(jobs=jobs, timezone="America/Los_Angeles")
@@ -1629,6 +1640,12 @@ def _settings_cfg(**overrides):
     {"near_miss_threshold": 80},        # > score_threshold
     {"score_threshold": "70"},          # strictness applies to peers too
     {"max_scored_per_run": 30.0},
+    {"us_only": "yes"},                 # must be bool
+    {"us_only": 1},                     # int is not bool
+    {"rescore_min_score": 30.0},        # float rejected
+    {"rescore_min_score": True},        # bool rejected
+    {"rescore_min_score": -1},          # below range
+    {"rescore_min_score": 101},         # above range
 ])
 async def test_put_jobs_settings_rejects_invalid(monkeypatch, body):
     import web.app as webapp
@@ -1648,6 +1665,7 @@ async def test_put_jobs_settings_rejects_invalid(monkeypatch, body):
                               "score_threshold": 0}),        # strong threshold is 0
     ({}, {"near_miss_threshold": 69}),                       # top of the band
     ({}, {}),                                                # partial update keeps merged state valid
+    ({}, {"us_only": True, "rescore_min_score": 42}),        # new config fields persist
 ])
 async def test_put_jobs_settings_accepts_valid(monkeypatch, cfg_over, body):
     import web.app as webapp
@@ -1659,8 +1677,67 @@ async def test_put_jobs_settings_accepts_valid(monkeypatch, cfg_over, body):
     monkeypatch.setattr(webapp, "save_config", lambda c: saved.append(c))
     monkeypatch.setattr(webapp, "jobs_status", AsyncMock(return_value={"next_run": None}))
     await webapp.put_jobs_settings(body)
-    assert saved and saved[0].jobs.near_miss_threshold == body.get(
-        "near_miss_threshold", cfg.jobs.near_miss_threshold)
+    assert saved
+    
+    if "near_miss_threshold" in body:
+        assert saved[0].jobs.near_miss_threshold == body["near_miss_threshold"]
+    if "us_only" in body:
+        assert saved[0].jobs.us_only == body["us_only"]
+    if "rescore_min_score" in body:
+        assert saved[0].jobs.rescore_min_score == body["rescore_min_score"]
+
+
+@pytest.mark.asyncio
+async def test_jobs_status_passes_rescore_floor(monkeypatch):
+    import web.app as webapp
+    from core.jobs.matcher import PROMPT_VERSION
+    from unittest.mock import AsyncMock
+    cfg = _settings_cfg()
+    cfg.jobs.rescore_min_score = 42
+    monkeypatch.setattr(webapp, "get_config", lambda: cfg)
+    monkeypatch.setattr(webapp, "_jobs_ready", lambda: None)
+    monkeypatch.setattr(webapp, "_scheduler", None)
+    monkeypatch.setattr(webapp, "_job_service", AsyncMock(running=False))
+    
+    # Force get_inputs_hash to return true-ish
+    monkeypatch.setattr("core.jobs.matcher.get_inputs_hash", lambda r, p: "hash123")
+    
+    mock_store = AsyncMock()
+    mock_store.count_stale_scores.return_value = 5
+    mock_store.get_recent_runs.return_value = []
+    mock_store.list_companies.return_value = []
+    mock_store.unscored_jobs.return_value = []
+    monkeypatch.setattr(webapp, "_job_store", mock_store)
+    
+    res = await webapp.jobs_status()
+    assert res["stale_scores"] == 5
+    # verify the floor was passed down correctly (arg 3)
+    mock_store.count_stale_scores.assert_awaited_with("hash123", PROMPT_VERSION, 42)
+
+
+@pytest.mark.asyncio
+async def test_rescore_stale_jobs_passes_rescore_floor(monkeypatch):
+    import web.app as webapp
+    from core.jobs.matcher import PROMPT_VERSION
+    from unittest.mock import AsyncMock, Mock
+    cfg = _settings_cfg()
+    cfg.jobs.rescore_min_score = 42
+    monkeypatch.setattr(webapp, "get_config", lambda: cfg)
+    monkeypatch.setattr(webapp, "_jobs_ready", lambda: None)
+    
+    monkeypatch.setattr("core.jobs.matcher.get_inputs_hash", lambda r, p: "hash123")
+    
+    mock_store = AsyncMock()
+    mock_store.reset_stale_scores.return_value = 2
+    monkeypatch.setattr(webapp, "_job_store", mock_store)
+    
+    mock_service = Mock(running=False)
+    monkeypatch.setattr(webapp, "_job_service", mock_service)
+    
+    res = await webapp.rescore_stale_jobs()
+    assert res["reset_count"] == 2
+    # verify the floor was passed down correctly (arg 3)
+    mock_store.reset_stale_scores.assert_awaited_with("hash123", PROMPT_VERSION, 42)
 
 
 # ─── Amendment-12 matrix: setup template seeding ─────────────────────────────
@@ -1686,3 +1763,234 @@ def test_load_scorer_inputs_never_creates_prefs_file(tmp_path):
     custom = tmp_path / "custom" / "prefs.md"
     matcher.load_scorer_inputs(resume, str(custom))
     assert not custom.exists() and not custom.parent.exists()
+
+@pytest.mark.asyncio
+async def test_wave_semantics_and_hard_failures(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    # 5 jobs: testing final partial wave and failures
+    jobs = [make_job(cid, f"r{i}") for i in range(5)]
+    await store.sync_jobs(cid, FetchResult(jobs, True, []))
+    pending = await store.list_jobs()
+    
+    backend = AsyncMock()
+    backend.name = "claude"
+    backend.preflight.return_value = None
+    
+    call_records = []
+    
+    async def mock_score(model, resume, job_list, prefs=""):
+        job = job_list[0]
+        call_records.append(job["id"])
+        
+        # job 3 throws hard error (second wave)
+        if job["external_id"] == "r3":
+            raise RuntimeError("hard error in wave 2")
+            
+        return [{"job_id": job["id"], "score": 80, "rationale": "r", "missing_skills": ""}]
+        
+    backend.score_batch.side_effect = mock_score
+    
+    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test", max_scored_per_run=10, scorer_concurrency=3)
+    with patch("core.jobs.matcher.get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
+        
+    # First wave (r0, r1, r2) succeeds
+    # Second wave (r3, r4) hits hard failure on r3. r4 succeeds.
+    # Because hard failure in wave 2, r4 is saved, r3 is not soft-retried, aborts.
+    assert "scored" in out
+    assert out["scored"] == 4
+    assert out["failed"] == 0
+    assert "errors" in out
+    assert len(out["errors"]) == 1
+    assert "hard error in wave 2" in out["errors"][0]
+    
+@pytest.mark.asyncio
+async def test_hard_failure_during_soft_retry(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "test"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    
+    backend = AsyncMock()
+    backend.name = "claude"
+    backend.preflight.return_value = None
+    
+    call_count = 0
+    async def mock_score(model, resume, job_list, prefs=""):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return None # Trigger soft retry
+        raise RuntimeError("hard failure on soft retry")
+        
+    backend.score_batch.side_effect = mock_score
+    
+    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test", scorer_concurrency=1)
+    with patch("core.jobs.matcher.get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
+        
+    assert "errors" in out
+    assert "hard failure on soft retry" in out["errors"][0]
+
+def test_uncapped_jd():
+    from core.jobs.matcher import build_user_message, JD_MAX_CHARS
+    
+    assert JD_MAX_CHARS == 24000
+    
+    long_desc = "A" * 15000
+    j = {"id": 1, "title": "SWE", "description": long_desc}
+    msg = build_user_message("resume", [j])
+    assert long_desc in msg # Should not be truncated
+    
+    way_too_long = "B" * 25000
+    j2 = {"id": 2, "title": "SWE", "description": way_too_long}
+    msg2 = build_user_message("resume", [j2])
+    assert "B" * 24000 in msg2
+    assert "B" * 24001 not in msg2
+
+@pytest.mark.asyncio
+async def test_subprocess_cleanup_on_timeout():
+    from core.cli_backend import call_claude_text_only
+    import asyncio
+    
+    with patch("core.cli_backend.asyncio.create_subprocess_exec") as spawn:
+        proc = AsyncMock()
+        proc.communicate.side_effect = asyncio.TimeoutError()
+        from unittest.mock import MagicMock
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock()
+        spawn.return_value = proc
+        
+        with pytest.raises(TimeoutError):
+            await call_claude_text_only("m", "s", "u", 1)
+            
+        proc.kill.assert_called_once()
+        proc.wait.assert_awaited_once()
+
+
+# ─── US-only location filter + rescore floor (skip-at-scoring) ──────────────
+
+from core.jobs.location import is_us_location
+
+
+@pytest.mark.parametrize("loc,expected", [
+    ("Los Angeles, USA", True),
+    ("San Francisco, CA", True),
+    ("Austin, Texas", True),
+    ("Remote - USA", True),
+    ("United States ", True),
+    ("Los Angeles, USA; Sydney, Australia", True),   # any US office -> keep
+    ("Mercer Island, USA; Redwood City, USA", True),
+    ("Shanghai, China", False),
+    ("Singapore", False),
+    ("Sydney, Australia", False),
+    ("London, United Kingdom", False),
+    ("Toronto, Canada", False),                       # explicit Canada guard
+    ("Berlin, Germany", False),
+    (None, True),                                     # unknown -> fail open
+    ("", True),
+    ("   ", True),
+    ("Vancouver, Canada; Seattle, WA", True),
+    ("Lausanne, Switzerland", False),
+    ("Medusa, Greece", False),
+    ("Remote - US", True),
+    ("Boston, United Kingdom", False),
+    ("Indianapolis, IN", True),                       # 'india' must not false-match
+    ("Chinatown, San Francisco", True),               # 'china' must not false-match
+])
+def test_is_us_location(loc, expected):
+    assert is_us_location(loc) is expected
+
+
+@pytest.mark.asyncio
+async def test_unscored_jobs_us_only_filter(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    jobs = [
+        make_job(cid, "us1", location="Los Angeles, USA"),
+        make_job(cid, "cn1", location="Shanghai, China"),
+        make_job(cid, "multi", location="Los Angeles, USA; Sydney, Australia"),
+        make_job(cid, "blank", location=None),
+        make_job(cid, "sg1", location="Singapore"),
+    ]
+    await store.sync_jobs(cid, FetchResult(jobs, True, []))
+
+    all_ids = {j["external_id"]: j["id"] for j in await store.list_jobs()}
+    # us_only off: every unscored job is a candidate
+    off = {j["id"] for j in await store.unscored_jobs(100, us_only=False)}
+    assert off == set(all_ids.values())
+    # us_only on: non-US (China, Singapore) skipped; US + multi-office + blank kept
+    on = {j["id"] for j in await store.unscored_jobs(100, us_only=True)}
+    assert all_ids["us1"] in on and all_ids["multi"] in on and all_ids["blank"] in on
+    assert all_ids["cn1"] not in on and all_ids["sg1"] not in on
+
+
+@pytest.mark.asyncio
+async def test_unscored_jobs_us_only_respects_limit(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    # interleave non-US so a naive SQL LIMIT would starve US jobs
+    jobs = []
+    for i in range(5):
+        jobs.append(make_job(cid, f"cn{i}", location="Shanghai, China"))
+        jobs.append(make_job(cid, f"us{i}", location="Seattle, WA"))
+    await store.sync_jobs(cid, FetchResult(jobs, True, []))
+    
+    # Force distinct first_seen_at so we can test newest-first order
+    for i in range(5):
+        # f"{i:02d}" ensures string sorting works nicely (00, 01, ..., 04)
+        await store._db.execute("UPDATE jobs SET first_seen_at = ? WHERE external_id = ?", (f"2023-01-01T00:00:{i*2:02d}Z", f"cn{i}"))
+        await store._db.execute("UPDATE jobs SET first_seen_at = ? WHERE external_id = ?", (f"2023-01-01T00:00:{i*2+1:02d}Z", f"us{i}"))
+    await store._db.commit()
+
+    picked = await store.unscored_jobs(3, us_only=True)
+    assert len(picked) == 3
+    # Expect newest US jobs: us4, us3, us2
+    assert [j["external_id"] for j in picked] == ["us4", "us3", "us2"]
+
+@pytest.mark.asyncio
+async def test_stale_reset_integration_us_only(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult(
+        [make_job(cid, "cn_stale", location="Shanghai, China"),
+         make_job(cid, "us_stale", location="Los Angeles, USA")], True, []))
+    ids = {j["external_id"]: j["id"] for j in await store.list_jobs()}
+    
+    # Both scored under an old prompt version -> stale vs "v3"
+    await store.save_score(ids["cn_stale"], 90, "r", "", "claude:m", "v2", "h")
+    await store.save_score(ids["us_stale"], 90, "r", "", "claude:m", "v2", "h")
+    
+    # Reset stale scores
+    count = await store.reset_stale_scores("h", "v3", 30)
+    assert count == 2
+    
+    # Fetch unscored with us_only=True
+    picked = await store.unscored_jobs(10, us_only=True)
+    assert len(picked) == 1
+    assert picked[0]["external_id"] == "us_stale"
+
+
+@pytest.mark.asyncio
+async def test_rescore_floor_excludes_low_scores(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult(
+        [make_job(cid, "hi"), make_job(cid, "lo")], True, []))
+    ids = {j["external_id"]: j["id"] for j in await store.list_jobs()}
+    # both scored under an old prompt version -> stale vs "v3"
+    await store.save_score(ids["hi"], 82, "r", "", "claude:m", "v2", "h")
+    await store.save_score(ids["lo"], 12, "r", "", "claude:m", "v2", "h")
+    
+    # floor 30 boundary: job scored exactly 30 is counted/re-queued, 29 is NOT
+    await store.save_score(ids["lo"], 29, "r", "", "claude:m", "v2", "h")
+    ids["mid"] = (await store.upsert_company("A", "greenhouse", {"slug": "a"})) # hack to just get another job
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "mid")], True, []))
+    ids["mid"] = [j["id"] for j in await store.list_jobs() if j["external_id"] == "mid"][0]
+    await store.save_score(ids["mid"], 30, "r", "", "claude:m", "v2", "h")
+
+    # floor 30: hi(82) and mid(30) count, lo(29) does not
+    assert await store.count_stale_scores("h", "v3", 30) == 2
+    assert await store.reset_stale_scores("h", "v3", 30) == 2
+    # the 29 job kept its score (not re-queued), the high & mid jobs were nulled
+    assert (await store.get_job(ids["lo"]))["score"] == 29
+    assert (await store.get_job(ids["mid"]))["score"] is None
+    assert (await store.get_job(ids["hi"]))["score"] is None
+    # floor 0: all three are stale
+    await store.save_score(ids["hi"], 82, "r", "", "claude:m", "v2", "h")
+    await store.save_score(ids["mid"], 30, "r", "", "claude:m", "v2", "h")
+    assert await store.count_stale_scores("h", "v3", 0) == 3
