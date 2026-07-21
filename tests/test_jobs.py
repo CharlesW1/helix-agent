@@ -143,6 +143,49 @@ async def test_digest_excludes_closed_jobs(store):
     assert not any(c["id"] == job["id"] for c in cands)
 
 
+@pytest.mark.asyncio
+async def test_top_recent_matches(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    jobs_data = [
+        ("j1_new_unnotified", "new", False, 90, False),
+        ("j2_new_notified", "new", True, 95, False),
+        ("j3_interested", "interested", True, 95, False),
+        ("j4_dismissed", "dismissed", False, 95, False),
+        ("j5_applied", "applied", False, 95, False),
+        ("j6_closed", "new", False, 95, True),
+        ("j7_low_score", "new", False, 60, False),
+    ]
+    jobs = [make_job(cid, ext_id) for ext_id, _, _, _, _ in jobs_data]
+    await store.sync_jobs(cid, FetchResult(jobs, True, []))
+    
+    db_jobs = await store.list_jobs(include_closed=True)
+    job_map = {j["external_id"]: j for j in db_jobs}
+    for ext_id, state, notif, score, closed in jobs_data:
+        dj = job_map[ext_id]
+        await store.save_score(dj["id"], score, "fit", "", "agy", "v1", "h")
+        await store.set_user_state(dj["id"], state)
+        if notif:
+            await store.mark_notified([dj["id"]])
+        if closed:
+            await store.close_job(dj["id"])
+            
+    matches = await store.top_recent_matches(70)
+    matched_ext_ids = {m["external_id"] for m in matches}
+    assert "j1_new_unnotified" in matched_ext_ids
+    assert "j2_new_notified" in matched_ext_ids
+    assert "j3_interested" in matched_ext_ids
+    assert "j4_dismissed" not in matched_ext_ids
+    assert "j5_applied" not in matched_ext_ids
+    assert "j6_closed" not in matched_ext_ids
+    assert "j7_low_score" not in matched_ext_ids
+    
+    j2 = next(m for m in matches if m["external_id"] == "j2_new_notified")
+    matches_ex = await store.top_recent_matches(70, exclude_ids=(j2["id"],))
+    matched_ex_ext_ids = {m["external_id"] for m in matches_ex}
+    assert "j1_new_unnotified" in matched_ex_ext_ids
+    assert "j2_new_notified" not in matched_ex_ext_ids
+    assert "j3_interested" in matched_ex_ext_ids
+
 # ---------------------------------------------------------------------------
 # Task 2 — Adapter tests
 # ---------------------------------------------------------------------------
@@ -507,6 +550,8 @@ async def test_send_digest_confirmed_behavior():
             return cands, 2
         async def list_companies(self):
             return [{"id": 10, "name": "Company X"}]
+        async def top_recent_matches(self, threshold, limit=5, exclude_ids=()):
+            return [{"id": 99, "company_id": 10, "title": "Top Pick", "score": 95, "location": "NYC"}]
 
         def __init__(self):
             self.notified = []
@@ -521,7 +566,7 @@ async def test_send_digest_confirmed_behavior():
     notifier = MockNotifier()
 
     res = await send_digest(store, notifier, threshold=70)
-    assert res["sent"] == 1
+    assert res["sent"] == 2
     assert res["overflow"] == 2
     assert store.notified == [1, 2, 3]
 
@@ -541,6 +586,8 @@ async def test_send_digest_partial_failure():
             return cands, 0
         async def list_companies(self):
             return [{"id": 10, "name": "Company X"}]
+        async def top_recent_matches(self, threshold, limit=5, exclude_ids=()):
+            return [{"id": 99, "company_id": 10, "title": "Top Pick", "score": 95, "location": "NYC"}]
 
         def __init__(self):
             self.notified = []
@@ -557,8 +604,47 @@ async def test_send_digest_partial_failure():
     notifier = MockNotifier()
 
     res = await send_digest(store, notifier, threshold=70)
-    assert res["sent"] == 2
+    assert res["sent"] == 3
     assert set(store.notified) == {1, 3}
+
+@pytest.mark.asyncio
+async def test_send_digest_recap_and_near_miss():
+    class MockStore:
+        async def digest_candidates(self, threshold, limit=10):
+            return [], 0
+        async def near_miss_candidates(self, lower, upper, limit=10):
+            return [{"id": 1, "company_id": 10, "title": "Near Miss", "score": 60}], 0
+        async def list_companies(self):
+            return [{"id": 10, "name": "Company X"}]
+        async def top_recent_matches(self, threshold, limit=5, exclude_ids=()):
+            return [
+                {"id": 99, "company_id": 10, "title": "Top Pick", "score": 95, "location": "NYC"},
+                {"id": 100, "company_id": 10, "title": "A" * 2000, "score": 95, "location": "NYC"}
+            ]
+        async def mark_near_miss_notified(self, ids):
+            self.near_notified = ids
+        near_notified = []
+
+    class MockNotifier:
+        def __init__(self):
+            self.notified_msgs = []
+        async def notify(self, msg):
+            self.notified_msgs.append(msg)
+            return True
+
+    store = MockStore()
+    notifier = MockNotifier()
+    
+    from core.jobs.digest import MAX_MESSAGE_LENGTH
+    res = await send_digest(store, notifier, threshold=70, near_miss_threshold=55)
+    
+    assert res["sent"] == 2
+    assert res["recap_sent"] == 2
+    assert store.near_notified == [1]
+    
+    recap_msg = notifier.notified_msgs[-1]
+    assert "⭐ **Top recent picks:**" in recap_msg
+    assert len(recap_msg) <= MAX_MESSAGE_LENGTH
 
 
 # ---------------------------------------------------------------------------

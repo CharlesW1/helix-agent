@@ -323,6 +323,33 @@ class JobStore:
         )
         await self._db.commit()
 
+    async def top_recent_matches(self, threshold: int, limit: int = 5,
+                                 exclude_ids: tuple[int, ...] = ()) -> list[dict]:
+        clauses = [
+            "j.closed_at IS NULL",
+            "j.user_state IN ('new', 'interested')",
+            "s.score >= ?"
+        ]
+        params = [threshold]
+
+        if exclude_ids:
+            marks = ",".join("?" * len(exclude_ids))
+            clauses.append(f"j.id NOT IN ({marks})")
+            params.extend(exclude_ids)
+
+        where = " WHERE " + " AND ".join(clauses)
+        params.append(limit)
+
+        cur = await self._db.execute(
+            f"SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
+            f"JOIN scores s ON j.id = s.job_id "
+            f"{where} "
+            f"ORDER BY j.first_seen_at DESC LIMIT ?",
+            params,
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
     # ── Query / user state ───────────────────────────────────────────
 
     async def list_jobs(

@@ -32,6 +32,19 @@ def _near_miss_block(candidate: dict) -> str:
     title = _truncate(candidate.get("title", "Unknown Role"), 60)
     return f"#{candidate['id']} {title} @ {company} ({location}) — score {candidate.get('score', 0)}"
 
+def _build_recap_message(picks: list[dict]) -> str | None:
+    if not picks:
+        return None
+    lines = ["⭐ **Top recent picks:**"]
+    for pick in picks:
+        lines.append(_near_miss_block(pick))
+    
+    msg = "\n".join(lines)
+    if len(msg) > MAX_MESSAGE_LENGTH:
+        msg = msg[:MAX_MESSAGE_LENGTH - 1] + "…"
+    return msg
+
+
 
 def _build_chunks(
     strong: list[dict], strong_overflow: int,
@@ -119,6 +132,10 @@ async def send_digest(store, notifier, threshold: int, near_miss_threshold: int 
     if not candidates and not near_misses:
         return {"sent": 0, "jobs_sent": 0, "failed_chunks": 0, "overflow": 0, "near_misses_sent": 0}
 
+    picks = await store.top_recent_matches(
+        threshold, limit=5, exclude_ids=tuple(c["id"] for c in candidates)
+    )
+
     companies = await store.list_companies()
     names = {company["id"]: company["name"] for company in companies}
     enriched = [
@@ -129,16 +146,27 @@ async def send_digest(store, notifier, threshold: int, near_miss_threshold: int 
         {**candidate, "company_name": names.get(candidate["company_id"], "Unknown")}
         for candidate in near_misses
     ]
+    enriched_picks = [
+        {**pick, "company_name": names.get(pick["company_id"], "Unknown")}
+        for pick in picks
+    ]
 
     chunks = _build_chunks(enriched, overflow, enriched_nm, near_overflow, nm_bounds)
+    recap_message = _build_recap_message(enriched_picks)
+    if recap_message:
+        chunks.append((recap_message, [], []))
+
     sent = 0
     confirmed_strong_ids: list[int] = []
     confirmed_near_ids: list[int] = []
+    recap_sent = 0
     for message, strong_ids, near_ids in chunks:
         if await notifier.notify(message):
             sent += 1
             confirmed_strong_ids.extend(strong_ids)
             confirmed_near_ids.extend(near_ids)
+            if recap_message and message == recap_message:
+                recap_sent = len(enriched_picks)
 
     if confirmed_strong_ids:
         await store.mark_notified(confirmed_strong_ids)
@@ -148,4 +176,5 @@ async def send_digest(store, notifier, threshold: int, near_miss_threshold: int 
     return {"sent": sent, "jobs_sent": len(confirmed_strong_ids),
             "failed_chunks": len(chunks) - sent, "overflow": overflow,
             "confirmed_candidates": [c for c in enriched if c["id"] in confirmed_strong_ids],
-            "near_misses_sent": len(confirmed_near_ids)}
+            "near_misses_sent": len(confirmed_near_ids),
+            "recap_sent": recap_sent}
