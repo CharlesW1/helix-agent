@@ -51,6 +51,33 @@ def _build_env() -> dict:
     return env
 
 
+def _extract_cli_error(stderr: str, stdout: str) -> str:
+    """Reduce a failed `claude -p` invocation to a short, human-readable error.
+
+    On API-level failures the CLI writes a JSON blob to STDOUT (with the useful
+    text in its "result" field) and leaves STDERR empty. Raising the raw blob
+    leaks it into logs and user-facing notifications, so pull out just the
+    message. Prefer real STDERR when present; always bound the length.
+    """
+    text = (stderr or "").strip()
+    if text:
+        return text[:300]
+    out = (stdout or "").strip()
+    if not out:
+        return "unknown error"
+    try:
+        data = json.loads(out)
+        msg = (data.get("result") or data.get("error") or "").strip()
+        if msg:
+            status = data.get("api_error_status")
+            if status:
+                msg = f"{msg} (HTTP {status})"
+            return msg[:300]
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        pass
+    return out[:200]
+
+
 async def _invoke(
     model: str,
     system: str,
@@ -103,7 +130,7 @@ async def _invoke(
         err = stderr.decode("utf-8", errors="replace")
         out = stdout.decode("utf-8", errors="replace")
         logger.error(f"claude CLI failed (exit {proc.returncode})\nSTDERR: {err[:1000]}\nSTDOUT: {out[:500]}")
-        raise RuntimeError(f"claude CLI exit {proc.returncode}: {err[:500] or out[:500]}")
+        raise RuntimeError(f"claude CLI exit {proc.returncode}: {_extract_cli_error(err, out)}")
 
     raw = stdout.decode("utf-8", errors="replace").strip()
     if not raw:
@@ -112,7 +139,7 @@ async def _invoke(
     data = json.loads(raw)
 
     if data.get("is_error"):
-        raise RuntimeError(f"Claude error: {data.get('result', data)}")
+        raise RuntimeError(f"Claude error: {str(data.get('result') or data)[:300]}")
 
     # Extract per-model usage stats for context window tracking
     model_usage = data.get("modelUsage", {}).get(model, {})
@@ -163,7 +190,8 @@ async def call_claude_text_only(model_id: str, system: str, user_message: str, t
     if proc.returncode != 0:
         err = stderr.decode("utf-8", errors="replace")
         out = stdout.decode("utf-8", errors="replace")
-        raise RuntimeError(f"claude CLI exit {proc.returncode}: {err[:500] or out[:500]}")
+        logger.error(f"claude CLI failed (exit {proc.returncode})\nSTDERR: {err[:1000]}\nSTDOUT: {out[:500]}")
+        raise RuntimeError(f"claude CLI exit {proc.returncode}: {_extract_cli_error(err, out)}")
 
     raw = stdout.decode("utf-8", errors="replace").strip()
     if not raw:
@@ -172,7 +200,7 @@ async def call_claude_text_only(model_id: str, system: str, user_message: str, t
     data = json.loads(raw)
 
     if data.get("is_error"):
-        raise RuntimeError(f"Claude error: {data.get('result', data)}")
+        raise RuntimeError(f"Claude error: {str(data.get('result') or data)[:300]}")
 
     return data.get("result", "")
 
