@@ -210,20 +210,20 @@ def build_messages(candidates: list[dict], overflow: int) -> list[str]:
     return [message for message, _, _ in _build_chunks(candidates, overflow, [], 0, (0, 0))]
 
 
-async def send_digest(store, notifier, threshold: int, near_miss_threshold: int = 0) -> dict:
+async def send_digest(store, notifier, threshold: int, near_miss_threshold: int = 0, us_only: bool = False) -> dict:
     """Send new strong matches and stamp only messages confirmed by a notifier."""
-    candidates, overflow = await store.digest_candidates(threshold, limit=10)
+    candidates, overflow = await store.digest_candidates(threshold, limit=10, us_only=us_only)
     near_misses, near_overflow = [], 0
     nm_bounds = (0, 0)
     if near_miss_threshold > 0 and near_miss_threshold < threshold:
         nm_bounds = (near_miss_threshold, threshold - 1)
-        near_misses, near_overflow = await store.near_miss_candidates(nm_bounds[0], nm_bounds[1], limit=10)
+        near_misses, near_overflow = await store.near_miss_candidates(nm_bounds[0], nm_bounds[1], limit=10, us_only=us_only)
 
     if not candidates and not near_misses:
         return {"sent": 0, "jobs_sent": 0, "failed_chunks": 0, "overflow": 0, "near_misses_sent": 0}
 
     picks = await store.top_recent_matches(
-        threshold, limit=5, exclude_ids=tuple(c["id"] for c in candidates)
+        threshold, limit=5, exclude_ids=tuple(c["id"] for c in candidates), us_only=us_only
     )
 
     companies = await store.list_companies()

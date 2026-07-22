@@ -253,28 +253,46 @@ class JobStore:
     # ── Digest / notification ────────────────────────────────────────
 
     async def digest_candidates(
-        self, threshold: int, limit: int
+        self, threshold: int, limit: int, us_only: bool = False
     ) -> tuple[list[dict], int]:
-        # Count total qualifying candidates
-        cur = await self._db.execute(
-            "SELECT COUNT(*) FROM jobs j JOIN scores s ON j.id = s.job_id "
-            "WHERE j.notified_at IS NULL AND s.score >= ? AND j.user_state = 'new' "
-            "AND j.closed_at IS NULL",
-            (threshold,),
-        )
-        total = (await cur.fetchone())[0]
-        overflow = max(0, total - limit)
+        if not us_only:
+            # Count total qualifying candidates
+            cur = await self._db.execute(
+                "SELECT COUNT(*) FROM jobs j JOIN scores s ON j.id = s.job_id "
+                "WHERE j.notified_at IS NULL AND s.score >= ? AND j.user_state = 'new' "
+                "AND j.closed_at IS NULL",
+                (threshold,),
+            )
+            total = (await cur.fetchone())[0]
+            overflow = max(0, total - limit)
 
+            cur = await self._db.execute(
+                "SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
+                "JOIN scores s ON j.id = s.job_id "
+                "WHERE j.notified_at IS NULL AND s.score >= ? AND j.user_state = 'new' "
+                "AND j.closed_at IS NULL "
+                "ORDER BY j.first_seen_at DESC LIMIT ?",
+                (threshold, limit),
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows], overflow
+
+        # When us_only, the US heuristic can't run in SQL, so fetch the full
+        # candidate set ordered, filter in Python (non-US jobs stay ingested
+        # but are never selected for notifications), then slice to `limit`. The pool
+        # is bounded by total open jobs, so fetching all is cheap.
         cur = await self._db.execute(
             "SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
             "JOIN scores s ON j.id = s.job_id "
             "WHERE j.notified_at IS NULL AND s.score >= ? AND j.user_state = 'new' "
             "AND j.closed_at IS NULL "
-            "ORDER BY j.first_seen_at DESC LIMIT ?",
-            (threshold, limit),
+            "ORDER BY j.first_seen_at DESC",
+            (threshold,),
         )
-        rows = await cur.fetchall()
-        return [dict(r) for r in rows], overflow
+        rows = [dict(r) for r in await cur.fetchall()]
+        eligible = [r for r in rows if is_us_location(r.get("location"))]
+        overflow = max(0, len(eligible) - limit)
+        return eligible[:limit], overflow
 
     async def mark_notified(self, job_ids: list[int]) -> None:
         if not job_ids:
@@ -288,29 +306,48 @@ class JobStore:
         await self._db.commit()
 
     async def near_miss_candidates(
-        self, lower: int, upper: int, limit: int
+        self, lower: int, upper: int, limit: int, us_only: bool = False
     ) -> tuple[list[dict], int]:
-        cur = await self._db.execute(
-            "SELECT COUNT(*) FROM jobs j JOIN scores s ON j.id = s.job_id "
-            "WHERE j.notified_at IS NULL AND j.near_miss_notified_at IS NULL "
-            "AND s.score >= ? AND s.score <= ? AND j.user_state = 'new' "
-            "AND j.closed_at IS NULL",
-            (lower, upper),
-        )
-        total = (await cur.fetchone())[0]
-        overflow = max(0, total - limit)
+        if not us_only:
+            cur = await self._db.execute(
+                "SELECT COUNT(*) FROM jobs j JOIN scores s ON j.id = s.job_id "
+                "WHERE j.notified_at IS NULL AND j.near_miss_notified_at IS NULL "
+                "AND s.score >= ? AND s.score <= ? AND j.user_state = 'new' "
+                "AND j.closed_at IS NULL",
+                (lower, upper),
+            )
+            total = (await cur.fetchone())[0]
+            overflow = max(0, total - limit)
 
+            cur = await self._db.execute(
+                "SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
+                "JOIN scores s ON j.id = s.job_id "
+                "WHERE j.notified_at IS NULL AND j.near_miss_notified_at IS NULL "
+                "AND s.score >= ? AND s.score <= ? AND j.user_state = 'new' "
+                "AND j.closed_at IS NULL "
+                "ORDER BY s.score DESC, j.first_seen_at DESC LIMIT ?",
+                (lower, upper, limit),
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows], overflow
+
+        # When us_only, the US heuristic can't run in SQL, so fetch the full
+        # candidate set ordered, filter in Python (non-US jobs stay ingested
+        # but are never selected for notifications), then slice to `limit`. The pool
+        # is bounded by total open jobs, so fetching all is cheap.
         cur = await self._db.execute(
             "SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
             "JOIN scores s ON j.id = s.job_id "
             "WHERE j.notified_at IS NULL AND j.near_miss_notified_at IS NULL "
             "AND s.score >= ? AND s.score <= ? AND j.user_state = 'new' "
             "AND j.closed_at IS NULL "
-            "ORDER BY s.score DESC, j.first_seen_at DESC LIMIT ?",
-            (lower, upper, limit),
+            "ORDER BY s.score DESC, j.first_seen_at DESC",
+            (lower, upper),
         )
-        rows = await cur.fetchall()
-        return [dict(r) for r in rows], overflow
+        rows = [dict(r) for r in await cur.fetchall()]
+        eligible = [r for r in rows if is_us_location(r.get("location"))]
+        overflow = max(0, len(eligible) - limit)
+        return eligible[:limit], overflow
 
     async def mark_near_miss_notified(self, job_ids: list[int]) -> None:
         if not job_ids:
@@ -324,7 +361,7 @@ class JobStore:
         await self._db.commit()
 
     async def top_recent_matches(self, threshold: int, limit: int = 5,
-                                 exclude_ids: tuple[int, ...] = ()) -> list[dict]:
+                                 exclude_ids: tuple[int, ...] = (), us_only: bool = False) -> list[dict]:
         clauses = [
             "j.closed_at IS NULL",
             "j.user_state IN ('new', 'interested')",
@@ -338,17 +375,33 @@ class JobStore:
             params.extend(exclude_ids)
 
         where = " WHERE " + " AND ".join(clauses)
-        params.append(limit)
 
+        if not us_only:
+            params.append(limit)
+            cur = await self._db.execute(
+                f"SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
+                f"JOIN scores s ON j.id = s.job_id "
+                f"{where} "
+                f"ORDER BY j.first_seen_at DESC LIMIT ?",
+                params,
+            )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+        # When us_only, the US heuristic can't run in SQL, so fetch the full
+        # candidate set ordered, filter in Python (non-US jobs stay ingested
+        # but are never selected for notifications), then slice to `limit`. The pool
+        # is bounded by total open jobs, so fetching all is cheap.
         cur = await self._db.execute(
             f"SELECT j.*, s.score, s.rationale, s.missing_skills FROM jobs j "
             f"JOIN scores s ON j.id = s.job_id "
             f"{where} "
-            f"ORDER BY j.first_seen_at DESC LIMIT ?",
+            f"ORDER BY j.first_seen_at DESC",
             params,
         )
-        rows = await cur.fetchall()
-        return [dict(r) for r in rows]
+        rows = [dict(r) for r in await cur.fetchall()]
+        eligible = [r for r in rows if is_us_location(r.get("location"))]
+        return eligible[:limit]
 
     # ── Query / user state ───────────────────────────────────────────
 

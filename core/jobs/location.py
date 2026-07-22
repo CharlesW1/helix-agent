@@ -1,10 +1,10 @@
-"""US-location detection for scoring eligibility.
+"""US-location detection for scoring and notification eligibility.
 
 Job locations are free text from many boards ("Los Angeles, USA",
 "Shanghai, China", "San Francisco, CA", "Remote - USA", multi-office
 "Los Angeles, USA; Sydney, Australia"). We only need a coarse, high-precision
 "could this be a US-based role?" signal to decide whether to spend scoring
-budget on it.
+budget on it, and whether to include it in Discord notifications.
 
 Rules:
 - We parse locations per-office (split by ';' and '/').
@@ -36,8 +36,9 @@ US_STATES = frozenset({
 # Two-letter USPS abbreviations (matched only as a standalone comma/slash
 # segment, e.g. "San Francisco, CA"). "CA" collides with Canada; an explicit
 # "canada" in the string is guarded below, but a bare "City, CA" is read as
-# California (the corpus has no bare-CA Canadian entries, and a rare false
-# positive only costs one scoring call since location isn't a hard filter).
+# California (the corpus has no bare-CA Canadian entries). A rare false positive
+# costs a scoring call, but a false negative can suppress a notification (though
+# the job remains visible in the dashboard).
 US_ABBREVS = frozenset({
     "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id",
     "il", "in", "ia", "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms",

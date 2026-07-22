@@ -541,7 +541,7 @@ def test_build_messages_chunking():
 @pytest.mark.asyncio
 async def test_send_digest_confirmed_behavior():
     class MockStore:
-        async def digest_candidates(self, threshold, limit=10):
+        async def digest_candidates(self, threshold, limit=10, **kwargs):
             cands = [
                 {"id": 1, "company_id": 10, "title": "A", "score": 90, "url": "url1"},
                 {"id": 2, "company_id": 10, "title": "B", "score": 85, "url": "url2"},
@@ -550,7 +550,7 @@ async def test_send_digest_confirmed_behavior():
             return cands, 2
         async def list_companies(self):
             return [{"id": 10, "name": "Company X"}]
-        async def top_recent_matches(self, threshold, limit=5, exclude_ids=()):
+        async def top_recent_matches(self, threshold, limit=5, exclude_ids=(), **kwargs):
             return [{"id": 99, "company_id": 10, "title": "Top Pick", "score": 95, "location": "NYC"}]
 
         def __init__(self):
@@ -582,11 +582,11 @@ async def test_send_digest_partial_failure():
         })
 
     class MockStore:
-        async def digest_candidates(self, threshold, limit=10):
+        async def digest_candidates(self, threshold, limit=10, **kwargs):
             return cands, 0
         async def list_companies(self):
             return [{"id": 10, "name": "Company X"}]
-        async def top_recent_matches(self, threshold, limit=5, exclude_ids=()):
+        async def top_recent_matches(self, threshold, limit=5, exclude_ids=(), **kwargs):
             return [{"id": 99, "company_id": 10, "title": "Top Pick", "score": 95, "location": "NYC"}]
 
         def __init__(self):
@@ -610,13 +610,13 @@ async def test_send_digest_partial_failure():
 @pytest.mark.asyncio
 async def test_send_digest_recap_and_near_miss():
     class MockStore:
-        async def digest_candidates(self, threshold, limit=10):
+        async def digest_candidates(self, threshold, limit=10, **kwargs):
             return [], 0
-        async def near_miss_candidates(self, lower, upper, limit=10):
+        async def near_miss_candidates(self, lower, upper, limit=10, **kwargs):
             return [{"id": 1, "company_id": 10, "title": "Near Miss", "score": 60}], 0
         async def list_companies(self):
             return [{"id": 10, "name": "Company X"}]
-        async def top_recent_matches(self, threshold, limit=5, exclude_ids=()):
+        async def top_recent_matches(self, threshold, limit=5, exclude_ids=(), **kwargs):
             return [
                 {"id": 99, "company_id": 10, "title": "Top Pick", "score": 95, "location": "NYC"},
                 {"id": 100, "company_id": 10, "title": "A" * 2000, "score": 95, "location": "NYC"}
@@ -659,7 +659,7 @@ def make_cfg_with_jobs(**overrides):
         resume_path="/definitely/missing/resume.md", score_threshold=70,
         scorer_backend="claude", scorer_model="test", max_scored_per_run=30,
         preferences_path="~/.helix/workspace/jobs/preferences.md",
-        near_miss_threshold=55,
+        near_miss_threshold=55, us_only=False,
     )
     for key, value in overrides.items():
         setattr(jobs, key, value)
@@ -2165,3 +2165,128 @@ def test_recap_pathological_long_field():
     assert len(msg) <= 1900
     assert "-# Best still-open matches, newest first" in msg
     assert "[" not in msg  # It skips the row completely
+
+
+@pytest.mark.asyncio
+async def test_service_passes_us_only_to_digest(store, monkeypatch, tmp_path):
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+    cfg = make_cfg_with_jobs(resume_path=str(resume), us_only=True)
+    service = JobMonitorService(store, lambda: cfg, AsyncMock())
+    
+    with patch("core.jobs.service.get_adapter", lambda _: AsyncMock()):
+        with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+            digest_mock = AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "overflow": 0})
+            with patch("core.jobs.digest.send_digest", digest_mock):
+                await service.run()
+                assert digest_mock.call_count == 1
+                assert digest_mock.call_args.kwargs.get("us_only") is True
+
+
+@pytest.mark.asyncio
+async def test_us_only_store_methods(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    # 3 jobs: one US, one SG, one blank
+    await store.sync_jobs(cid, FetchResult(
+        [make_job(cid, "sg", location="Singapore"),
+         make_job(cid, "us", location="San Francisco, CA"),
+         make_job(cid, "blank", location="   ")], True, []))
+    jobs = await store.list_jobs()
+    ids = {j["external_id"]: j["id"] for j in jobs}
+    
+    # Score them all high so they qualify for digest/near-miss/recap
+    for j in jobs:
+        await store.save_score(j["id"], 90, "r", "", "claude:m", "v2", "h")
+        
+    # digest_candidates
+    cand_all, _ = await store.digest_candidates(80, 10, us_only=False)
+    assert len(cand_all) == 3
+    cand_us, _ = await store.digest_candidates(80, 10, us_only=True)
+    assert len(cand_us) == 2
+    assert "sg" not in {c["external_id"] for c in cand_us}
+    
+    # near_miss_candidates
+    await store._db.execute("UPDATE scores SET score = 60") # move to near-miss
+    await store._db.commit()
+    nm_all, _ = await store.near_miss_candidates(50, 70, 10, us_only=False)
+    assert len(nm_all) == 3
+    nm_us, _ = await store.near_miss_candidates(50, 70, 10, us_only=True)
+    assert len(nm_us) == 2
+    assert "sg" not in {c["external_id"] for c in nm_us}
+    
+    # top_recent_matches
+    await store._db.execute("UPDATE scores SET score = 90") # move back up
+    await store._db.commit()
+    picks_all = await store.top_recent_matches(80, limit=5, us_only=False)
+    assert len(picks_all) == 3
+    picks_us = await store.top_recent_matches(80, limit=5, us_only=True)
+    assert len(picks_us) == 2
+    assert "sg" not in {c["external_id"] for c in picks_us}
+
+
+@pytest.mark.asyncio
+async def test_us_only_overflow(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    # 3 US + 2 foreign qualifying, limit 2
+    jobs = [
+        make_job(cid, "f1", location="London"),
+        make_job(cid, "f2", location="Tokyo"),
+        make_job(cid, "u1", location="NY, USA"),
+        make_job(cid, "u2", location="SF, CA"),
+        make_job(cid, "u3", location="Austin, TX"),
+    ]
+    await store.sync_jobs(cid, FetchResult(jobs, True, []))
+    
+    # Give them distinct first_seen_at
+    for i, j in enumerate(jobs):
+        await store._db.execute("UPDATE jobs SET first_seen_at = ? WHERE external_id = ?",
+                                (f"2023-01-01T00:00:0{i}Z", j.external_id))
+    await store._db.commit()
+        
+    for j in await store.list_jobs():
+        await store.save_score(j["id"], 90, "r", "", "claude:m", "v2", "h")
+        
+    cand, overflow = await store.digest_candidates(80, 2, us_only=True)
+    # The 2 newest US rows should be picked (u3 and u2 have latest timestamps since they were inserted last)
+    assert len(cand) == 2
+    assert cand[0]["external_id"] == "u3"
+    assert cand[1]["external_id"] == "u2"
+    assert overflow == 1 # 3 eligible - 2 limit = 1
+
+
+@pytest.mark.asyncio
+async def test_send_digest_end_to_end_us_only(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    jobs = [
+        make_job(cid, "f_nm", location="London"), # foreign near-miss
+        make_job(cid, "f_strong", location="Tokyo"), # foreign pick (strong)
+        make_job(cid, "u_nm", location="NY, USA"), # US near-miss
+    ]
+    await store.sync_jobs(cid, FetchResult(jobs, True, []))
+    ids = {j["external_id"]: j["id"] for j in await store.list_jobs()}
+    
+    await store.save_score(ids["f_nm"], 60, "r", "", "claude:m", "v2", "h")
+    await store.save_score(ids["f_strong"], 95, "r", "", "claude:m", "v2", "h")
+    await store.save_score(ids["u_nm"], 65, "r", "", "claude:m", "v2", "h")
+    
+    sent = []
+    class DummyNotifier:
+        async def notify(self, m):
+            sent.append(m)
+            return True
+            
+    from core.jobs import digest as digest_mod
+    res = await digest_mod.send_digest(store, DummyNotifier(), 70, 50, us_only=True)
+    
+    # foreign strong neither sent nor stamped
+    assert not (await store.get_job(ids["f_strong"]))["notified_at"]
+    # foreign near-miss neither sent nor stamped
+    assert not (await store.get_job(ids["f_nm"]))["near_miss_notified_at"]
+    # US near miss stamped
+    assert (await store.get_job(ids["u_nm"]))["near_miss_notified_at"]
+    
+    assert res["sent"] == 1
+    assert "Tokyo" not in sent[0]
+    assert "London" not in sent[0]
+    assert "NY, USA" in sent[0]
+

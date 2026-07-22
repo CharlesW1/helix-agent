@@ -150,7 +150,7 @@ class JobMonitorService:
         confirmed_candidates = []
         try:
             sent_result = await digest.send_digest(
-                self.store, self._notifier, jobs_cfg.score_threshold, jobs_cfg.near_miss_threshold
+                self.store, self._notifier, jobs_cfg.score_threshold, jobs_cfg.near_miss_threshold, us_only=jobs_cfg.us_only
             )
             summary["sent"] = sent_result["sent"]
             summary["matched_jobs"] = sent_result["jobs_sent"]
