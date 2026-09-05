@@ -2,6 +2,23 @@
 
 All notable changes to Helix Agent will be documented here.
 
+## [1.4.0] - 2026-09-05
+
+### Added
+- **Task queue and completion notifications** — queue background work, check status, cancel tasks, and receive Discord or Telegram completion notices.
+- **Workspace file browser** — browse, read, create, edit, and delete workspace files from the web admin UI with path-traversal protections.
+- **Workspace skill factory** — create and manage reusable workspace skills from the admin UI.
+- **Expanded test coverage** — added regression coverage for security, chat-scoped debounce behavior, and messaging adapters.
+
+### Fixed
+- **Security hardening** — closed 14 findings across command lookup, WebSocket input handling and rate limits, authentication, uploads, session handling, and model configuration.
+- **Reliable channel rotation** — configuration now reloads after changes, cron has the required CLI path, and shutdown cleans up orphaned Helix processes.
+- **Chat isolation and privacy** — debounce behavior is scoped per chat, and workspace memory privacy guidance is documented.
+- **Web UI polish** — updated themed screenshots and aligned Skills and Files tabs with the active theme.
+
+### Changed
+- **Version source of truth** — runtime version detection now reads the most recent semantic-version Git tag instead of parsing commit messages.
+
 ## [1.3.2] - 2026-04-18
 
 ### Fixed
