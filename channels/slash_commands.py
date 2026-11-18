@@ -204,11 +204,7 @@ async def handle_slash(
 
         from core.cli_backend import call_claude
 
-        # Use the lightest available model for summarization
-        try:
-            compact_model = cfg.models.resolve("haiku")
-        except ValueError:
-            compact_model = cfg.models.default_id
+        compact_model = cfg.models.compaction_id
 
         try:
             summary, _, _usage = await call_claude(

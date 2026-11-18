@@ -2,7 +2,7 @@
 Helix Discord Adapter
 discord.py 2.7.1 integration.
 DMs + guild channel support. AllowList enforced. Slash commands intercepted.
-V's emoji ⚡ used for acknowledgment reaction.
+V's emoji ⚡ used for acknowledgment reaction; ✅ or ❌ is added when an agent turn ends.
 Status indicators: thinking... → working on it... → reply.
 """
 
@@ -28,6 +28,9 @@ logger = logging.getLogger("helix.discord")
 
 DEBOUNCE_SECONDS = 1.5
 V_EMOJI = "⚡"
+DONE_EMOJI = "✅"
+FAILED_EMOJI = "❌"
+AGENT_ERROR_REPLY = "Something went wrong. Please try again."
 
 
 def _derive_routing(is_private: bool, sender_id: str, channel_id: str) -> tuple[str, bool]:
@@ -44,6 +47,14 @@ def _attribute(content: str, sender_name: str) -> str:
     "[Name]:" lines in message bodies cannot impersonate other speakers."""
     label = re.sub(r"[\[\]:]", "", sender_name).strip() or "user"
     return "\n".join(f"[{label}]: {line}" for line in content.splitlines() or [""])
+
+
+async def _react_quietly(message: Message, emoji: str) -> None:
+    """Add a status reaction. A missing reaction must never fail the turn."""
+    try:
+        await message.add_reaction(emoji)
+    except Exception as e:
+        logger.warning(f"Could not add {emoji} reaction: {e}")
 
 
 class DiscordAdapter(ChannelAdapter):
@@ -362,9 +373,13 @@ class DiscordAdapter(ChannelAdapter):
                         status_msg_disposed = True
                     except Exception:
                         pass
+            # The agent loop reports its own failures as this reply, not an exception.
+            finished_ok = full_response.strip() != AGENT_ERROR_REPLY
+            await _react_quietly(message, DONE_EMOJI if finished_ok else FAILED_EMOJI)
         except Exception as e:
             logger.error(f"Agent loop error: {e}", exc_info=True)
-            await send_reply("Something went wrong. Please try again.")
+            await send_reply(AGENT_ERROR_REPLY)
+            await _react_quietly(message, FAILED_EMOJI)
         finally:
             stop_typing.set()
             typing_task.cancel()

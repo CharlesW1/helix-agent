@@ -1,6 +1,6 @@
 """
 Helix Agent Loop
-Routes all AI calls through `claude -p` CLI (Max subscription, no extra usage).
+Routes agent calls through Claude Code's CLI with configured local-first routing.
 Session continuity: each (channel, peer) pair maps to a persistent Claude Code
 session resumed with --resume. New day = new session (daily reset).
 NO_REPLY sentinel suppresses responses (heartbeat use).
@@ -42,6 +42,7 @@ class AgentLoop:
         model_override: Optional[str] = None,
         allow_bash: bool = True,
         persona: Optional[str] = None,
+        heartbeat: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Main agent turn. Yields response text.
@@ -71,6 +72,7 @@ class AgentLoop:
                     claude_session_id=claude_session_id,
                     is_new_session=is_new_session,
                     allow_bash=allow_bash,
+                    heartbeat=heartbeat,
                 )
 
                 # Persist claude_session_id if new or changed (fresh start or resume fallback)
@@ -94,11 +96,11 @@ class AgentLoop:
                 logger.error(f"Full traceback: {traceback.format_exc()}")
                 yield "Something went wrong. Please try again."
 
-    async def _collect(self, channel: str, peer: str, message: str, model: str = None, allow_bash: bool = True) -> Optional[str]:
+    async def _collect(self, channel: str, peer: str, message: str, model: str = None, allow_bash: bool = True, heartbeat: bool = False) -> Optional[str]:
         """Run agent and collect full response. Returns None for NO_REPLY/errors."""
         try:
             parts = []
-            async for chunk in self.run(channel, peer, message, model_override=model, allow_bash=allow_bash):
+            async for chunk in self.run(channel, peer, message, model_override=model, allow_bash=allow_bash, heartbeat=heartbeat):
                 parts.append(chunk)
             full = "".join(parts)
             if not full.strip() or full.strip().startswith(NO_REPLY) or "Something went wrong" in full:
@@ -128,7 +130,7 @@ class AgentLoop:
                 "Only run each nightly task once (check heartbeat-state.json). "
                 "If all tasks are already done for today, reply exactly: NO_REPLY"
             )
-        return await self._collect(channel, "heartbeat", heartbeat_prompt, cfg.models.heartbeat_id)
+        return await self._collect(channel, "heartbeat", heartbeat_prompt, cfg.models.heartbeat_id, heartbeat=True)
 
     async def run_cron(
         self,

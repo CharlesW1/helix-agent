@@ -32,6 +32,16 @@ class ModelsConfig(BaseModel):
     default: str = "sonnet"
     heartbeat: str = "haiku"
     compaction: str = "haiku"
+    local_first: bool = False
+    local_model: str = "qwen38-local-100k:latest"
+    local_context_tokens: int = Field(default=100_000, ge=4096)
+    local_timeout_seconds: int = Field(default=180, ge=1, le=3600)
+    # Heartbeats are unattended, multi-turn, and nobody is waiting on them.
+    heartbeat_local_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    # Whole budget for one heartbeat, local attempt and fallback together. Kept
+    # under the 30-minute schedule so a stuck run never skips the next one.
+    heartbeat_timeout_seconds: int = Field(default=1500, ge=1, le=3600)
+    fallback: str = "sonnet"
 
     def resolve(self, alias_or_id: str) -> str:
         """Return model ID for an alias or pass through a full model ID."""
@@ -119,6 +129,10 @@ class JobsConfig(BaseModel):
     scorer_concurrency: int = 3
     us_only: bool = True
     rescore_min_score: int = 30
+    hybrid_enabled: bool = False
+    hybrid_local_model: str = "gemma4-local-100k:latest"
+    hybrid_escalation_threshold: int = 40
+    hybrid_local_concurrency: int = 1
 
 
 class CronJob(BaseModel):

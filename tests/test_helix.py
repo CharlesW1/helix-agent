@@ -9,6 +9,7 @@ Covers:
 - Context engine new vs resumed session behaviour (regression for Fix 4)
 """
 
+import asyncio
 import sqlite3
 import sys
 import types
@@ -1731,3 +1732,78 @@ class TestTemplatePersonas:
         for p in allp.values():
             assert len(p.accents) >= 6, f"{p.name} needs a real accent pool"
             assert "## Answering Style" in p.body or "Answering Style" in p.body
+
+
+@pytest.mark.skipif(not _HAS_REAL_DISCORD or not _HAS_REAL_SECURITY_AUTH,
+                    reason="needs the real discord and security.auth packages")
+class TestDiscordCompletionReaction:
+    """The user's message shows when an agent turn has finished, and how it ended."""
+
+    @staticmethod
+    def _run_turn(agent_run, content="are the scans ok?"):
+        from channels.discord_adapter import DiscordAdapter
+
+        message = MagicMock()
+        message.add_reaction = AsyncMock()
+        message.remove_reaction = AsyncMock()
+        status = MagicMock(edit=AsyncMock(), delete=AsyncMock())
+        message.channel.send = AsyncMock(return_value=status)
+        message.channel.trigger_typing = AsyncMock()
+        message.channel.id = 1
+
+        adapter = DiscordAdapter(MagicMock(), MagicMock(), MagicMock(), MagicMock())
+        adapter._client = MagicMock()
+        adapter.agent_loop.run = agent_run
+        with patch("channels.discord_adapter.is_owner_sender", return_value=True):
+            asyncio.run(adapter._process_message(message, content, "1", "someone", True))
+        return message, status
+
+    @staticmethod
+    def _reactions(message):
+        return [call.args[0] for call in message.add_reaction.await_args_list]
+
+    def test_successful_reply_gets_done_reaction(self):
+        async def agent_run(*args, **kwargs):
+            yield "All good."
+
+        message, status = self._run_turn(agent_run)
+        assert self._reactions(message) == ["⚡", "✅"]
+        status.edit.assert_awaited_once_with(content="All good.")
+
+    def test_silent_reply_still_gets_done_reaction(self):
+        async def agent_run(*args, **kwargs):
+            yield "NO_REPLY"
+
+        message, _ = self._run_turn(agent_run)
+        assert self._reactions(message) == ["⚡", "✅"]
+
+    def test_error_reply_from_agent_loop_gets_failed_reaction(self):
+        async def agent_run(*args, **kwargs):
+            yield "Something went wrong. Please try again."
+
+        message, _ = self._run_turn(agent_run)
+        assert self._reactions(message) == ["⚡", "❌"]
+
+    def test_exception_from_agent_loop_gets_failed_reaction(self):
+        async def agent_run(*args, **kwargs):
+            raise RuntimeError("boom")
+            yield  # pragma: no cover
+
+        message, status = self._run_turn(agent_run)
+        assert self._reactions(message) == ["⚡", "❌"]
+        status.edit.assert_awaited_once_with(content="Something went wrong. Please try again.")
+
+    def test_reply_mentioning_the_error_phrase_counts_as_done(self):
+        async def agent_run(*args, **kwargs):
+            yield "The log said: Something went wrong. Please try again. It was a 404."
+
+        message, _ = self._run_turn(agent_run)
+        assert self._reactions(message) == ["⚡", "✅"]
+
+    def test_reaction_failure_does_not_break_the_reply(self):
+        from channels.discord_adapter import _react_quietly
+
+        message = MagicMock()
+        message.add_reaction = AsyncMock(side_effect=RuntimeError("no permission"))
+        asyncio.run(_react_quietly(message, "✅"))
+        message.add_reaction.assert_awaited_once_with("✅")
