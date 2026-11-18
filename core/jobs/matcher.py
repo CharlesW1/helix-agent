@@ -9,11 +9,14 @@ import tempfile
 import os
 from pathlib import Path
 
+import httpx
+
 from core import cli_backend
 
 logger = logging.getLogger("helix.jobs.matcher")
 PROMPT_VERSION = "v3"
 JD_MAX_CHARS = 24_000
+GEMMA_HYBRID_PROMPT_PATH = Path(__file__).parent / "prompts" / "gemma_round2.txt"
 
 def load_scorer_inputs(resume_path: str, preferences_path: str) -> tuple[str | None, str, str | None, str | None]:
     resume_text = None
@@ -58,6 +61,39 @@ SYSTEM_PROMPT = (
     '"<one sentence>", "missing_skills": "<comma-separated, may be empty>"}]'
 )
 
+OLLAMA_SCORE_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "job_id": {"type": "integer"},
+            "score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "rationale": {"type": "string"},
+            "missing_skills": {"type": "string"},
+        },
+        "required": ["job_id", "score", "rationale", "missing_skills"],
+    },
+}
+
+OLLAMA_SYSTEM_PROMPT = SYSTEM_PROMPT + (
+    "\n\nApply this score calibration strictly; matching title or broad software "
+    "experience alone is not enough for a high score:\n"
+    "- 0-20: wrong function, explicit dealbreaker, or fundamentally unqualified.\n"
+    "- 21-39: adjacent role with major seniority, domain, location, or skills gaps.\n"
+    "- 40-54: plausible candidate, but multiple important requirements or preferences are unmet.\n"
+    "- 55-69: near miss; relevant background, but at least one material gap remains.\n"
+    "- 70-84: strong match that meets nearly all important requirements and preferences.\n"
+    "- 85-100: exceptional direct match; reserve for unusually close alignment.\n"
+    "Evaluate seniority, function, required skills, domain, and explicit preferences independently "
+    "before choosing the final band."
+)
+
+OLLAMA_DEFAULT_CONTEXT_RESERVE = 4_096
+
+
+class OllamaContextError(RuntimeError):
+    """The configured model context cannot safely contain a scoring request."""
+
 
 def build_user_message(resume_text: str, jobs: list[dict], preferences_text: str = "") -> str:
     parts = [f"RESUME:\n{resume_text}"]
@@ -71,14 +107,20 @@ def build_user_message(resume_text: str, jobs: list[dict], preferences_text: str
     return "\n".join(parts)
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)  # bool is an int subclass
+
+
 def parse_scores(raw: str):
     m = re.search(r"\[.*\]", raw or "", re.DOTALL)
     if not m:
         return None
     try:
         items = json.loads(m.group(0))
-        return [i for i in items if isinstance(i.get("job_id"), int)
-                and isinstance(i.get("score"), int) and 0 <= i["score"] <= 100]
+        return [i for i in items if isinstance(i, dict) and _is_int(i.get("job_id"))
+                and _is_int(i.get("score")) and 0 <= i["score"] <= 100
+                and isinstance(i.get("rationale", ""), str)
+                and isinstance(i.get("missing_skills", ""), str)]
     except (json.JSONDecodeError, AttributeError, TypeError):
         return None
 
@@ -88,8 +130,151 @@ class ClaudeBackend:
     async def preflight(self, model: str):
         return None  # claude -p --model errors on unknown ids; resolve() validates aliases
     async def score_batch(self, model, resume_text, jobs, preferences_text=""):
+        expected_ids = {job["id"] for job in jobs}
+        def valid_scores(text):
+            scores = parse_scores(text)
+            return (scores is not None and len(scores) == len(expected_ids)
+                    and {item["job_id"] for item in scores} == expected_ids)
         raw = await cli_backend.call_claude_text_only(model, SYSTEM_PROMPT,
-                                                      build_user_message(resume_text, jobs, preferences_text))
+                                                      build_user_message(resume_text, jobs, preferences_text),
+                                                      validator=valid_scores)
+        scores = parse_scores(raw)
+        if scores is not None:
+            for item in scores:
+                item["_model_provenance"] = getattr(raw, "provenance", f"claude:{model}")
+        return scores
+
+
+class OllamaBackend:
+    """Local, no-tools scorer using Ollama's structured chat API."""
+
+    name = "ollama"
+
+    def __init__(self, system_prompt: str | None = None, min_context_tokens: int = 0,
+                 context_reserve_tokens: int = OLLAMA_DEFAULT_CONTEXT_RESERVE):
+        self.system_prompt = system_prompt or OLLAMA_SYSTEM_PROMPT
+        self.min_context_tokens = max(0, min_context_tokens)
+        self.context_reserve_tokens = max(1, context_reserve_tokens)
+        self._context_by_model: dict[str, dict] = {}
+
+    @staticmethod
+    def _base_url() -> str:
+        value = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        if not value.startswith(("http://", "https://")):
+            value = f"http://{value}"
+        return value
+
+    @staticmethod
+    def _timeout() -> float:
+        try:
+            return max(10.0, float(os.environ.get("OLLAMA_SCORER_TIMEOUT", "300")))
+        except ValueError:
+            return 300.0
+
+    async def preflight(self, model: str):
+        if not model.strip():
+            raise RuntimeError("Ollama scorer model cannot be empty")
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(self._timeout(), connect=5.0)) as client:
+                response = await client.get(f"{self._base_url()}/api/tags")
+                response.raise_for_status()
+                show_response = await client.post(
+                    f"{self._base_url()}/api/show", json={"model": model}
+                )
+                show_response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Ollama is unavailable: {type(exc).__name__}") from exc
+
+        installed = {
+            value
+            for item in response.json().get("models", [])
+            for value in (item.get("name"), item.get("model"))
+            if value
+        }
+        aliases = {model, f"{model}:latest"} if ":" not in model else {model}
+        if installed.isdisjoint(aliases):
+            raise RuntimeError(
+                f"Ollama model {model!r} is not installed; available: {sorted(installed)}"
+            )
+
+        show = show_response.json()
+        configured_match = re.search(r"^num_ctx\s+(\d+)\s*$", show.get("parameters", ""), re.MULTILINE)
+        configured = int(configured_match.group(1)) if configured_match else None
+        native_values = [
+            value for key, value in show.get("model_info", {}).items()
+            if key.endswith(".context_length") and isinstance(value, int)
+        ]
+        native = min(native_values) if native_values else None
+        if configured is None and native is None:
+            raise RuntimeError(f"Ollama model {model!r} exposes no context-window metadata")
+        effective = min(value for value in (configured, native) if value is not None)
+        info = {
+            "configured_tokens": configured,
+            "native_tokens": native,
+            "effective_tokens": effective,
+            "reserve_tokens": self.context_reserve_tokens,
+        }
+        if effective < self.min_context_tokens:
+            raise OllamaContextError(
+                f"Ollama model {model!r} has an effective {effective}-token context, below the "
+                f"required {self.min_context_tokens}-token baseline"
+            )
+        self._context_by_model[model] = info
+        return dict(info)
+
+    def context_info(self, model: str) -> dict | None:
+        info = self._context_by_model.get(model)
+        return dict(info) if info else None
+
+    def estimate_request_tokens(self, resume_text: str, jobs: list[dict],
+                                preferences_text: str = "") -> int:
+        """Conservative upper bound: UTF-8 bytes plus chat/schema framing."""
+        user_message = build_user_message(resume_text, jobs, preferences_text)
+        text_bytes = len(self.system_prompt.encode("utf-8")) + len(user_message.encode("utf-8"))
+        return text_bytes + 512
+
+    def ensure_context_fits(self, model: str, resume_text: str, jobs: list[dict],
+                            preferences_text: str = "") -> int:
+        info = self._context_by_model.get(model)
+        if info is None:
+            raise RuntimeError(f"Ollama preflight must run before scoring with {model!r}")
+        estimated = self.estimate_request_tokens(resume_text, jobs, preferences_text)
+        available = info["effective_tokens"] - info["reserve_tokens"]
+        if estimated > available:
+            raise OllamaContextError(
+                f"Ollama request conservatively needs {estimated} tokens but model {model!r} "
+                f"has {available} available after a {info['reserve_tokens']}-token output reserve"
+            )
+        return estimated
+
+    async def score_batch(self, model, resume_text, jobs, preferences_text=""):
+        self.ensure_context_fits(model, resume_text, jobs, preferences_text)
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": self.system_prompt},
+                {
+                    "role": "user",
+                    "content": build_user_message(resume_text, jobs, preferences_text),
+                },
+            ],
+            "stream": False,
+            "think": False,
+            "format": OLLAMA_SCORE_SCHEMA,
+            # Pin the request to the context discovered during preflight so
+            # Ollama server-wide defaults cannot silently shrink the window.
+            "options": {
+                "temperature": 0,
+                "num_ctx": self._context_by_model[model]["effective_tokens"],
+            },
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout()) as client:
+                response = await client.post(f"{self._base_url()}/api/chat", json=payload)
+                response.raise_for_status()
+                raw = response.json().get("message", {}).get("content", "")
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Ollama scoring failed: {type(exc).__name__}") from exc
         return parse_scores(raw)
 
 
@@ -141,11 +326,17 @@ class CodexBackend:
                 pass
 
 
-SAFE_BACKENDS = frozenset({"claude"})
+SAFE_BACKENDS = frozenset({"claude", "ollama"})
 
-# AgyBackend and CodexBackend excluded from SAFE_BACKENDS because the agy sandbox
-# check failed (it observed filesystem reads, so it's not a true no-tools boundary).
-_BACKENDS = {"claude": ClaudeBackend(), "agy": AgyBackend(), "codex": CodexBackend()}
+# Ollama is safe because the request exposes no tools and stays on localhost.
+# AgyBackend and CodexBackend remain excluded because the agy sandbox check
+# observed filesystem reads, so it is not a true no-tools boundary.
+_BACKENDS = {
+    "claude": ClaudeBackend(),
+    "ollama": OllamaBackend(),
+    "agy": AgyBackend(),
+    "codex": CodexBackend(),
+}
 
 
 def get_backend(name: str, allow_unsafe: bool = False):
@@ -154,6 +345,150 @@ def get_backend(name: str, allow_unsafe: bool = False):
     if name not in SAFE_BACKENDS and not allow_unsafe:
         raise RuntimeError(f"Backend {name!r} is unsafe (not in SAFE_BACKENDS).")
     return _BACKENDS[name]
+
+
+def load_gemma_hybrid_prompt() -> tuple[str, str]:
+    prompt = GEMMA_HYBRID_PROMPT_PATH.read_text()
+    version = f"gemma-r2-prod-{hashlib.sha256(prompt.encode()).hexdigest()[:12]}"
+    return prompt, version
+
+
+async def _score_one(backend, model: str, resume_text: str, job: dict,
+                     preferences_text: str) -> dict | None:
+    result = await backend.score_batch(model, resume_text, [job], preferences_text)
+    if not isinstance(result, list):
+        return None
+    return next((item for item in result if item.get("job_id") == job["id"]), None)
+
+
+async def score_pending_hybrid(
+    store,
+    cfg,
+    resume_text: str,
+    preferences_text: str,
+    combined_hash: str,
+    claude_model: str,
+) -> dict:
+    """Gemma screens first; jobs at or above the threshold are rescored by
+    ClaudeBackend, whose scores alone can trigger notifications.
+
+    ClaudeBackend follows the agent routing policy: with models.local_first on,
+    it asks the local agent model first and only reaches Claude when that
+    output fails validation. Each score records its real model provenance.
+    """
+    local_model = cfg.hybrid_local_model
+    local_provenance = f"ollama:{local_model}"
+    local_prompt, local_prompt_version = load_gemma_hybrid_prompt()
+    threshold = cfg.hybrid_escalation_threshold
+    local_backend = OllamaBackend(system_prompt=local_prompt, min_context_tokens=100_000)
+    claude_backend = ClaudeBackend()
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    local_available = True
+    try:
+        await local_backend.preflight(local_model)
+    except Exception as exc:
+        local_available = False
+        warnings.append(f"Gemma preflight failed; failing open to Claude: {exc}")
+    await claude_backend.preflight(claude_model)
+
+    pending = await store.hybrid_pending_jobs(
+        cfg.max_scored_per_run,
+        local_provenance,
+        local_prompt_version,
+        combined_hash,
+        threshold,
+        us_only=getattr(cfg, "us_only", False),
+    )
+    escalate: list[dict] = []
+    local_scored = local_rejected = local_failed = local_cached = 0
+    local_concurrency = getattr(cfg, "hybrid_local_concurrency", 1)
+
+    for offset in range(0, len(pending), local_concurrency):
+        wave = pending[offset:offset + local_concurrency]
+        to_score = []
+        for job in wave:
+            cached = (
+                isinstance(job.get("local_score"), int)
+                and job.get("local_model") == local_provenance
+                and job.get("local_prompt_version") == local_prompt_version
+                and job.get("local_resume_hash") == combined_hash
+            )
+            if cached:
+                local_cached += 1
+                if job["local_score"] >= threshold:
+                    escalate.append(job)
+                else:
+                    local_rejected += 1
+            else:
+                to_score.append(job)
+
+        if not to_score:
+            continue
+        if local_available:
+            results = await asyncio.gather(
+                *[_score_one(local_backend, local_model, resume_text, job, preferences_text)
+                  for job in to_score],
+                return_exceptions=True,
+            )
+        else:
+            results = [RuntimeError("Gemma unavailable") for _ in to_score]
+
+        for job, result in zip(to_score, results):
+            if isinstance(result, Exception) or result is None:
+                reason = str(result) if isinstance(result, Exception) else "unparseable scorer output"
+                await store.record_local_score_failure(
+                    job["id"], reason, local_provenance, local_prompt_version, combined_hash
+                )
+                local_failed += 1
+                escalate.append(job)  # fail open: local failure must never hide a candidate
+                continue
+            await store.save_local_score(
+                job["id"], result["score"], result.get("rationale", ""),
+                result.get("missing_skills", ""), local_provenance,
+                local_prompt_version, combined_hash,
+            )
+            local_scored += 1
+            if result["score"] >= threshold:
+                escalate.append(job)
+            else:
+                local_rejected += 1
+
+    scored = failed = 0
+    claude_concurrency = getattr(cfg, "scorer_concurrency", 3)
+    for offset in range(0, len(escalate), claude_concurrency):
+        wave = escalate[offset:offset + claude_concurrency]
+        results = await asyncio.gather(
+            *[_score_one(claude_backend, claude_model, resume_text, job, preferences_text)
+              for job in wave],
+            return_exceptions=True,
+        )
+        for job, result in zip(wave, results):
+            if isinstance(result, Exception) or result is None:
+                reason = str(result) if isinstance(result, Exception) else "unparseable scorer output"
+                await store.record_score_failure(job["id"], reason)
+                failed += 1
+                errors.append(f"Job {job['id']} Claude scoring failed: {reason}")
+                continue
+            await store.save_score(
+                job["id"], result["score"], result.get("rationale", ""),
+                result.get("missing_skills", ""), result.get("_model_provenance", f"claude:{claude_model}"),
+                PROMPT_VERSION, combined_hash,
+            )
+            scored += 1
+
+    return {
+        "scored": scored,
+        "failed": failed,
+        "local_scored": local_scored,
+        "local_rejected": local_rejected,
+        "local_failed": local_failed,
+        "local_cached": local_cached,
+        "escalated": len(escalate),
+        "errors": errors,
+        "warnings": warnings,
+    }
 
 
 async def score_pending(store, cfg, resume_text: str, preferences_text: str, combined_hash: str, resolved_model: str = None) -> dict:
@@ -184,7 +519,7 @@ async def score_pending(store, cfg, resume_text: str, preferences_text: str, com
                     if item:
                         await store.save_score(j["id"], item["score"], item.get("rationale", ""),
                                                item.get("missing_skills", ""),
-                                               f"{cfg.scorer_backend}:{resolved_model}",
+                                               item.get("_model_provenance", f"{cfg.scorer_backend}:{resolved_model}"),
                                                PROMPT_VERSION, resume_hash)
                         scored += 1
             return {"scored": scored, "failed": failed, "errors": [str(hard_failures[0])]}
@@ -208,7 +543,7 @@ async def score_pending(store, cfg, resume_text: str, preferences_text: str, com
             else:
                 await store.save_score(j["id"], item["score"], item.get("rationale", ""),
                                        item.get("missing_skills", ""),
-                                       f"{cfg.scorer_backend}:{resolved_model}",
+                                       item.get("_model_provenance", f"{cfg.scorer_backend}:{resolved_model}"),
                                        PROMPT_VERSION, resume_hash)
                 scored += 1
 

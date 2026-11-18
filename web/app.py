@@ -606,7 +606,10 @@ async def list_jobs(company: int | None = None, min_score: int | None = None,
 @app.get("/api/jobs/status", dependencies=[Depends(require_auth)])
 async def jobs_status():
     _jobs_ready()
-    from core.jobs.matcher import SAFE_BACKENDS, _BACKENDS, PROMPT_VERSION, get_inputs_hash
+    from core.jobs.matcher import (
+        SAFE_BACKENDS, _BACKENDS, PROMPT_VERSION, get_inputs_hash,
+        load_gemma_hybrid_prompt,
+    )
     cfg = get_config()
     scheduled = _scheduler.get_job("job_monitor") if _scheduler else None
 
@@ -619,12 +622,25 @@ async def jobs_status():
     recent_runs = await _job_store.get_recent_runs(10)
     last_run = recent_runs[0] if recent_runs else None
 
+    if cfg.jobs.hybrid_enabled and current_hash:
+        _, local_prompt_version = load_gemma_hybrid_prompt()
+        pending = await _job_store.hybrid_pending_jobs(
+            10000,
+            f"ollama:{cfg.jobs.hybrid_local_model}",
+            local_prompt_version,
+            current_hash,
+            cfg.jobs.hybrid_escalation_threshold,
+            us_only=cfg.jobs.us_only,
+        )
+    else:
+        pending = await _job_store.unscored_jobs(10000, us_only=cfg.jobs.us_only)
+
     return {"enabled": cfg.jobs.enabled, "schedule": cfg.jobs.schedule,
             "next_run": scheduled.next_run_time.isoformat() if scheduled and scheduled.next_run_time else None,
             "last_run": last_run, "running": _job_service.running,
             "recent_runs": recent_runs, "stale_scores": stale_scores,
             "companies": await _job_store.list_companies(),
-            "unscored": len(await _job_store.unscored_jobs(10000, us_only=cfg.jobs.us_only)),
+            "unscored": len(pending),
             "safe_backends": sorted(SAFE_BACKENDS),
             "blocked_backends": sorted(set(_BACKENDS) - SAFE_BACKENDS)}
 
@@ -649,13 +665,17 @@ async def put_jobs_settings(body: dict):
         raise HTTPException(422, "enabled must be a boolean")
     if "us_only" in body and not isinstance(body["us_only"], bool):
         raise HTTPException(422, "us_only must be a boolean")
-    for key in ("schedule", "scorer_backend", "scorer_model", "resume_path"):
+    if "hybrid_enabled" in body and not isinstance(body["hybrid_enabled"], bool):
+        raise HTTPException(422, "hybrid_enabled must be a boolean")
+    for key in ("schedule", "scorer_backend", "scorer_model", "resume_path",
+                "hybrid_local_model"):
         if key in body and not isinstance(body[key], str):
             raise HTTPException(422, f"{key} must be a string")
     # Genuine ints only — bool is an int subclass, and int(...) would silently
     # accept "55" or truncate 55.9 (0.5 would even disable near-misses).
     for key in ("score_threshold", "max_scored_per_run", "near_miss_threshold",
-                "scorer_concurrency", "rescore_min_score"):
+                "scorer_concurrency", "rescore_min_score",
+                "hybrid_escalation_threshold", "hybrid_local_concurrency"):
         if key in body and type(body[key]) is not int:
             raise HTTPException(422, f"{key} must be an integer")
     schedule = str(body.get("schedule", cfg.jobs.schedule)).strip()
@@ -669,6 +689,13 @@ async def put_jobs_settings(body: dict):
     scorer_backend = str(body.get("scorer_backend", cfg.jobs.scorer_backend)).strip()
     scorer_model = str(body.get("scorer_model", cfg.jobs.scorer_model)).strip()
     resume_path = str(body.get("resume_path", cfg.jobs.resume_path)).strip()
+    hybrid_enabled = bool(body.get("hybrid_enabled", cfg.jobs.hybrid_enabled))
+    hybrid_local_model = str(body.get(
+        "hybrid_local_model", cfg.jobs.hybrid_local_model)).strip()
+    hybrid_escalation_threshold = body.get(
+        "hybrid_escalation_threshold", cfg.jobs.hybrid_escalation_threshold)
+    hybrid_local_concurrency = body.get(
+        "hybrid_local_concurrency", cfg.jobs.hybrid_local_concurrency)
 
     # Validate
     try:
@@ -687,12 +714,20 @@ async def put_jobs_settings(body: dict):
         raise HTTPException(422, "scorer_concurrency must be between 1 and 10")
     if not (0 <= rescore_min_score <= 100):
         raise HTTPException(422, "rescore_min_score must be between 0 and 100")
+    if not (0 <= hybrid_escalation_threshold <= 100):
+        raise HTTPException(422, "hybrid_escalation_threshold must be between 0 and 100")
+    if not (1 <= hybrid_local_concurrency <= 10):
+        raise HTTPException(422, "hybrid_local_concurrency must be between 1 and 10")
     if scorer_backend not in SAFE_BACKENDS:
         raise HTTPException(422, f"scorer_backend must be one of {sorted(SAFE_BACKENDS)}")
     if not scorer_model:
         raise HTTPException(422, "scorer_model cannot be empty")
     if not resume_path:
         raise HTTPException(422, "resume_path cannot be empty")
+    if not hybrid_local_model:
+        raise HTTPException(422, "hybrid_local_model cannot be empty")
+    if hybrid_enabled and scorer_backend != "claude":
+        raise HTTPException(422, "hybrid scoring requires scorer_backend='claude'")
 
     cfg.jobs.schedule = schedule
     cfg.jobs.enabled = enabled
@@ -705,6 +740,10 @@ async def put_jobs_settings(body: dict):
     cfg.jobs.scorer_backend = scorer_backend
     cfg.jobs.scorer_model = scorer_model
     cfg.jobs.resume_path = resume_path
+    cfg.jobs.hybrid_enabled = hybrid_enabled
+    cfg.jobs.hybrid_local_model = hybrid_local_model
+    cfg.jobs.hybrid_escalation_threshold = hybrid_escalation_threshold
+    cfg.jobs.hybrid_local_concurrency = hybrid_local_concurrency
     save_config(cfg)
     if _scheduler:
         if _scheduler.get_job("job_monitor"):

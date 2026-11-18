@@ -122,6 +122,19 @@ Helix wraps Claude Code's CLI (`claude -p`). When you send a message:
 4. Claude Code handles everything — tool execution, file operations, web searches
 5. The response comes back through the same channel
 
+For local agents, set `models.local_first` to `true` in `~/.helix/config.json`.
+Helix then sends agent turns, heartbeats, compaction, and snapshots through
+the same CLI to Ollama at `http://127.0.0.1:11434`, preserving session continuity
+and tool restrictions. Final job scoring uses Ollama directly with no tools
+and thinking disabled. `models.local_model` selects the
+installed model (default `qwen38-local-100k:latest`),
+`models.local_context_tokens` sets its context budget (default 100000), and
+`models.local_timeout_seconds` bounds each local attempt (default 180).
+Failed local requests fall back to the requested Claude model, or
+`models.fallback` (default `sonnet`) when the requested model is local.
+The existing Gemma job screen still runs before final scoring; a high Gemma
+score alone does not trigger a notification.
+
 Your agent has access to the same tools as Claude Code: Bash, file read/write/edit, web search, web fetch. Permissions are managed through Claude Code's `~/.claude/settings.json`.
 
 > **Why `--resume` matters:** Most Claude frontends resend the entire conversation history with every message, which burns tokens fast and hits rate limits quickly. Helix uses Claude Code's `--resume` flag to continue existing sessions — only the new message and system prompt are sent each turn. The full conversation context is preserved on disk and picked up automatically. The result is dramatically lower token usage, longer conversations before hitting limits, and true session persistence across restarts.

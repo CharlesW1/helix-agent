@@ -437,6 +437,12 @@ def make_jobs_cfg(**overrides):
         max_scored_per_run=30,
         preferences_path="~/.helix/workspace/jobs/preferences.md",
         near_miss_threshold=55,
+        scorer_concurrency=3,
+        us_only=False,
+        hybrid_enabled=False,
+        hybrid_local_model="gemma4-local-100k:latest",
+        hybrid_escalation_threshold=40,
+        hybrid_local_concurrency=1,
     )
     for k, v in overrides.items():
         setattr(cfg, k, v)
@@ -483,6 +489,117 @@ async def test_score_pending_respects_cap(store):
     assert backend.score_batch.call_count == 3
 
 
+@pytest.mark.asyncio
+async def test_hybrid_gemma_rejection_is_terminal_local_evidence(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    job = (await store.list_jobs())[0]
+
+    gemma = AsyncMock()
+    gemma.preflight.return_value = None
+    gemma.score_batch.return_value = [{
+        "job_id": job["id"], "score": 25, "rationale": "weak fit",
+        "missing_skills": "domain experience",
+    }]
+    claude = AsyncMock()
+    claude.preflight.return_value = None
+    cfg = make_jobs_cfg(hybrid_enabled=True)
+
+    with patch.object(matcher, "OllamaBackend", return_value=gemma), \
+         patch.object(matcher, "ClaudeBackend", return_value=claude):
+        out = await matcher.score_pending_hybrid(
+            store, cfg, "resume", "preferences", "hash1", "claude-sonnet-4-6")
+
+    assert out["local_rejected"] == 1
+    assert out["scored"] == 0
+    claude.score_batch.assert_not_called()
+    saved = await store.get_job(job["id"])
+    assert saved["score"] is None
+    assert saved["local_score"] == 25
+    assert saved["local_model"] == "ollama:gemma4-local-100k:latest"
+    assert saved["gemma_score"] == 25
+    _, prompt_version = matcher.load_gemma_hybrid_prompt()
+    assert await store.hybrid_pending_jobs(
+        10, saved["local_model"], prompt_version, "hash1", 40) == []
+
+
+@pytest.mark.asyncio
+async def test_hybrid_gemma_escalates_to_authoritative_claude_score(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r1")], True, []))
+    job = (await store.list_jobs())[0]
+
+    gemma = AsyncMock()
+    gemma.preflight.return_value = None
+    gemma.score_batch.return_value = [{
+        "job_id": job["id"], "score": 62, "rationale": "possible fit",
+        "missing_skills": "none",
+    }]
+    claude = AsyncMock()
+    claude.preflight.return_value = None
+    claude.score_batch.return_value = [{
+        "job_id": job["id"], "score": 78, "rationale": "strong fit",
+        "missing_skills": "none",
+    }]
+
+    with patch.object(matcher, "OllamaBackend", return_value=gemma), \
+         patch.object(matcher, "ClaudeBackend", return_value=claude):
+        out = await matcher.score_pending_hybrid(
+            store, make_jobs_cfg(hybrid_enabled=True), "resume", "", "hash1",
+            "claude-sonnet-4-6")
+
+    assert out["escalated"] == 1 and out["scored"] == 1
+    saved = await store.get_job(job["id"])
+    assert saved["local_score"] == 62
+    assert saved["score"] == 78
+    assert saved["model"] == "claude:claude-sonnet-4-6"
+
+
+@pytest.mark.asyncio
+async def test_hybrid_gemma_failure_fails_open_and_cached_result_is_reused(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([
+        make_job(cid, "local-failure"), make_job(cid, "cached-local")], True, []))
+    jobs = {job["external_id"]: job for job in await store.list_jobs()}
+
+    gemma = AsyncMock()
+    gemma.preflight.return_value = None
+
+    async def local_score(_model, _resume, batch, _prefs=""):
+        if batch[0]["external_id"] == "local-failure":
+            raise RuntimeError("ollama unavailable")
+        return [{"job_id": batch[0]["id"], "score": 55,
+                 "rationale": "review", "missing_skills": ""}]
+
+    gemma.score_batch.side_effect = local_score
+    claude = AsyncMock()
+    claude.preflight.return_value = None
+    claude.score_batch.side_effect = RuntimeError("temporary Claude failure")
+    cfg = make_jobs_cfg(hybrid_enabled=True)
+
+    with patch.object(matcher, "OllamaBackend", return_value=gemma), \
+         patch.object(matcher, "ClaudeBackend", return_value=claude):
+        first = await matcher.score_pending_hybrid(
+            store, cfg, "resume", "", "hash1", "claude-sonnet-4-6")
+        claude.score_batch.side_effect = lambda _model, _resume, batch, _prefs="": [{
+            "job_id": batch[0]["id"], "score": 70, "rationale": "confirmed",
+            "missing_skills": "",
+        }]
+        second = await matcher.score_pending_hybrid(
+            store, cfg, "resume", "", "hash1", "claude-sonnet-4-6")
+
+    assert first["local_failed"] == 1 and first["failed"] == 2
+    assert second["local_cached"] == 1
+    # The failed local screen retries, while the successful local screen is cached.
+    assert gemma.score_batch.call_count == 3
+    assert second["scored"] == 2
+    failed_local = await store.get_job(jobs["local-failure"]["id"])
+    cached_local = await store.get_job(jobs["cached-local"]["id"])
+    assert failed_local["score"] == 70
+    assert failed_local["local_last_error"] == "ollama unavailable"
+    assert cached_local["local_score"] == 55 and cached_local["score"] == 70
+
+
 def test_parse_scores_rejects_garbage():
     assert matcher.parse_scores("not json at all") is None
     assert matcher.parse_scores('```json\n[{"job_id":1,"score":90,"rationale":"r","missing_skills":""}]\n```')[0]["score"] == 90
@@ -501,6 +618,109 @@ async def test_claude_backend_command_has_no_tools():
         assert "--disallowedTools" in cmd
         dis = cmd[cmd.index("--disallowedTools") + 1]
         assert "Bash" in dis and "WebFetch" in dis
+
+
+@pytest.mark.asyncio
+async def test_ollama_backend_uses_local_structured_no_tools_request():
+    from core.jobs.matcher import OllamaBackend
+
+    requests = []
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url):
+            requests.append(("GET", url, None))
+            return FakeResponse({"models": [{"name": "qwen-test:latest"}]})
+
+        async def post(self, url, json):
+            requests.append(("POST", url, json))
+            if url.endswith("/api/show"):
+                return FakeResponse({
+                    "parameters": "num_ctx 200000\ntemperature 1",
+                    "model_info": {"qwen.context_length": 262144},
+                })
+            result = [{"job_id": 7, "score": 81, "rationale": "fit", "missing_skills": ""}]
+            return FakeResponse({"message": {"content": __import__("json").dumps(result)}})
+
+    with patch("core.jobs.matcher.httpx.AsyncClient", return_value=FakeClient()):
+        backend = OllamaBackend(system_prompt="model-specific calibration")
+        context = await backend.preflight("qwen-test:latest")
+        scores = await backend.score_batch(
+            "qwen-test:latest", "resume", [{"id": 7, "title": "SWE"}]
+        )
+
+    assert scores[0]["score"] == 81
+    assert context == {
+        "configured_tokens": 200000,
+        "native_tokens": 262144,
+        "effective_tokens": 200000,
+        "reserve_tokens": 4096,
+    }
+    method, url, payload = requests[-1]
+    assert method == "POST" and url == "http://127.0.0.1:11434/api/chat"
+    assert payload["stream"] is False and payload["think"] is False
+    assert payload["options"]["temperature"] == 0
+    assert payload["options"]["num_ctx"] == 200000
+    assert payload["format"]["type"] == "array"
+    assert payload["messages"][0]["content"] == "model-specific calibration"
+    assert "tools" not in payload
+
+
+@pytest.mark.asyncio
+async def test_ollama_backend_enforces_context_baseline_and_request_fit():
+    from core.jobs.matcher import OllamaBackend, OllamaContextError
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._payload = payload
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return None
+        async def get(self, url):
+            return FakeResponse({"models": [{"name": "small:latest"}]})
+        async def post(self, url, json):
+            return FakeResponse({
+                "parameters": "num_ctx 100000",
+                "model_info": {"test.context_length": 262144},
+            })
+
+    with patch("core.jobs.matcher.httpx.AsyncClient", return_value=FakeClient()):
+        backend = OllamaBackend(min_context_tokens=100001)
+        with pytest.raises(OllamaContextError, match="below the required"):
+            await backend.preflight("small:latest")
+
+        backend = OllamaBackend(context_reserve_tokens=95000)
+        await backend.preflight("small:latest")
+        with pytest.raises(OllamaContextError, match="output reserve"):
+            backend.ensure_context_fits(
+                "small:latest", "r" * 6000, [{"id": 1, "title": "SWE"}]
+            )
+
+
+def test_ollama_backend_is_allowed():
+    assert matcher.get_backend("ollama").name == "ollama"
 
 # ---------------------------------------------------------------------------
 # Task 6 — Digest and notifications
@@ -1469,15 +1689,17 @@ async def test_stale_scores_legacy_null_metadata(store):
 # ─── Amendment-12 matrix: migrations ─────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_migration_fresh_db_reaches_v3(store):
+async def test_migration_fresh_db_reaches_v4(store):
     cur = await store._db.execute("PRAGMA user_version")
-    assert (await cur.fetchone())[0] == 3
+    assert (await cur.fetchone())[0] == 4
     cur = await store._db.execute("SELECT near_miss_notified_at FROM jobs LIMIT 0")
+    assert cur is not None
+    cur = await store._db.execute("SELECT local_score FROM (SELECT score AS local_score FROM local_scores) LIMIT 0")
     assert cur is not None
 
 
 @pytest.mark.asyncio
-async def test_migration_v2_upgrades_to_v3_without_data_loss(tmp_path):
+async def test_migration_v2_upgrades_to_v4_without_data_loss(tmp_path):
     import sqlite3 as sq
     from core.jobs.store import MIGRATIONS
     path = tmp_path / "old.db"
@@ -1493,8 +1715,9 @@ async def test_migration_v2_upgrades_to_v3_without_data_loss(tmp_path):
     await s.open()
     try:
         cur = await s._db.execute("PRAGMA user_version")
-        assert (await cur.fetchone())[0] == 3
+        assert (await cur.fetchone())[0] == 4
         await s._db.execute("SELECT near_miss_notified_at FROM jobs LIMIT 0")
+        await s._db.execute("SELECT score FROM local_scores LIMIT 0")
         assert [c["name"] for c in await s.list_companies()] == ["A"]
     finally:
         await s.close()
@@ -1720,7 +1943,11 @@ def _settings_cfg(**overrides):
         near_miss_threshold=55, max_scored_per_run=30, scorer_backend="claude",
         scorer_model="test", resume_path="/r.md",
         preferences_path="/p.md", scorer_concurrency=3,
-        us_only=True, rescore_min_score=30)
+        us_only=True, rescore_min_score=30,
+        hybrid_enabled=False,
+        hybrid_local_model="gemma4-local-100k:latest",
+        hybrid_escalation_threshold=40,
+        hybrid_local_concurrency=1)
     for k, v in overrides.items():
         setattr(jobs, k, v)
     return types.SimpleNamespace(jobs=jobs, timezone="America/Los_Angeles")
@@ -1743,6 +1970,15 @@ def _settings_cfg(**overrides):
     {"rescore_min_score": True},        # bool rejected
     {"rescore_min_score": -1},          # below range
     {"rescore_min_score": 101},         # above range
+    {"hybrid_enabled": 1},             # must be bool
+    {"hybrid_local_model": ""},        # required even while disabled
+    {"hybrid_escalation_threshold": 40.0},
+    {"hybrid_escalation_threshold": -1},
+    {"hybrid_escalation_threshold": 101},
+    {"hybrid_local_concurrency": True},
+    {"hybrid_local_concurrency": 0},
+    {"hybrid_local_concurrency": 11},
+    {"hybrid_enabled": True, "scorer_backend": "ollama"},
 ])
 async def test_put_jobs_settings_rejects_invalid(monkeypatch, body):
     import web.app as webapp
@@ -1763,6 +1999,8 @@ async def test_put_jobs_settings_rejects_invalid(monkeypatch, body):
     ({}, {"near_miss_threshold": 69}),                       # top of the band
     ({}, {}),                                                # partial update keeps merged state valid
     ({}, {"us_only": True, "rescore_min_score": 42}),        # new config fields persist
+    ({}, {"hybrid_enabled": True, "hybrid_local_model": "gemma4-local-100k:latest",
+          "hybrid_escalation_threshold": 40, "hybrid_local_concurrency": 1}),
 ])
 async def test_put_jobs_settings_accepts_valid(monkeypatch, cfg_over, body):
     import web.app as webapp
@@ -1782,6 +2020,10 @@ async def test_put_jobs_settings_accepts_valid(monkeypatch, cfg_over, body):
         assert saved[0].jobs.us_only == body["us_only"]
     if "rescore_min_score" in body:
         assert saved[0].jobs.rescore_min_score == body["rescore_min_score"]
+    for key in ("hybrid_enabled", "hybrid_local_model",
+                "hybrid_escalation_threshold", "hybrid_local_concurrency"):
+        if key in body:
+            assert getattr(saved[0].jobs, key) == body[key]
 
 
 @pytest.mark.asyncio
@@ -2290,3 +2532,53 @@ async def test_send_digest_end_to_end_us_only(store):
     assert "London" not in sent[0]
     assert "NY, USA" in sent[0]
 
+
+def test_parse_scores_rejects_malformed_items():
+    from core.jobs.matcher import parse_scores
+    raw = json.dumps([
+        {"job_id": 1, "score": True, "rationale": "", "missing_skills": ""},
+        {"job_id": 2, "score": 50, "rationale": ["not", "text"], "missing_skills": ""},
+        {"job_id": 3, "score": 70, "rationale": "fine", "missing_skills": ""},
+        "not an object",
+    ])
+    assert [item["job_id"] for item in parse_scores(raw)] == [3]
+
+
+@pytest.mark.asyncio
+async def test_changed_posting_drops_cached_gemma_score(tmp_path):
+    from core.jobs.store import JobStore
+    store = JobStore(tmp_path / "jobs.db")
+    await store.open()
+    try:
+        await store._db.execute(
+            "INSERT INTO companies (id, name, adapter) VALUES (1, 'Acme', 'greenhouse')")
+        await store._db.execute(
+            "INSERT INTO jobs (id, company_id, external_id, title, url, description, location,"
+            " first_seen_at, last_seen_at) VALUES (1, 1, 'x', 'Engineer', 'u', 'old', 'NYC', 'n', 'n')")
+        await store._db.commit()
+        await store.save_local_score(1, 10, "r", "", "gemma", "v1", "h")
+        await store.update_job_details(1, {"description": "old"})
+        cur = await store._db.execute("SELECT COUNT(*) FROM local_scores")
+        assert (await cur.fetchone())[0] == 1
+        await store.update_job_details(1, {"description": "new text"})
+        cur = await store._db.execute("SELECT COUNT(*) FROM local_scores")
+        assert (await cur.fetchone())[0] == 0
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_migration_leaves_version_unchanged(tmp_path, monkeypatch):
+    import aiosqlite
+    from core.jobs import store as store_module
+    path = tmp_path / "jobs.db"
+    broken = list(store_module.MIGRATIONS[:-1]) + [
+        "CREATE TABLE local_scores (job_id INTEGER); CREATE TABLE nope (;"]
+    monkeypatch.setattr(store_module, "MIGRATIONS", broken)
+    with pytest.raises(Exception):
+        await store_module.JobStore(path).open()
+    async with aiosqlite.connect(path) as db:
+        version = (await (await db.execute("PRAGMA user_version")).fetchone())[0]
+        tables = [r[0] for r in await (await db.execute(
+            "SELECT name FROM sqlite_master WHERE name='local_scores'")).fetchall()]
+    assert version == len(broken) - 1 and tables == []

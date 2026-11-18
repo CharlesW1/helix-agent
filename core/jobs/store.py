@@ -58,7 +58,16 @@ MIGRATIONS = [
     # v3
     """
     ALTER TABLE jobs ADD COLUMN near_miss_notified_at TEXT;
+    """,
+    # v4 — first-stage Gemma screen; scores holds the final scorer's results
     """
+    CREATE TABLE local_scores (
+      job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+      score INTEGER, rationale TEXT, missing_skills TEXT,
+      model TEXT, prompt_version TEXT, resume_hash TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, scored_at TEXT
+    );
+    """,
 ]
 
 
@@ -80,10 +89,16 @@ class JobStore:
         await self._db.execute("PRAGMA foreign_keys=ON")
         cur = await self._db.execute("PRAGMA user_version")
         version = (await cur.fetchone())[0]
-        for i, migration in enumerate(MIGRATIONS[version:], start=version + 1):
-            await self._db.executescript(migration)
-            await self._db.execute(f"PRAGMA user_version={i}")
-        await self._db.commit()
+        try:
+            for i, migration in enumerate(MIGRATIONS[version:], start=version + 1):
+                # One transaction per step: an interrupted migration leaves neither
+                # its tables nor its version number behind.
+                await self._db.executescript(
+                    f"BEGIN IMMEDIATE;\n{migration}\nPRAGMA user_version={i};\nCOMMIT;")
+        except Exception:
+            await self._db.close()  # closing rolls back the open transaction
+            self._db = None
+            raise
 
     async def close(self):
         if self._db:
@@ -171,6 +186,9 @@ class JobStore:
             if row:
                 if row["closed_at"] is not None:
                     await self._db.execute("DELETE FROM scores WHERE job_id=?", (row["id"],))
+                    await self._db.execute("DELETE FROM local_scores WHERE job_id=?", (row["id"],))
+                await self._drop_stale_local_score(
+                    row["id"], {"title": j.title, "location": j.location, "description": j.description})
                 await self._db.execute(
                     "UPDATE jobs SET last_seen_at=?, misses=0, closed_at=NULL,"
                     " title=?, url=?, location=?, department=?, description=?, posted_at=?, raw_json=? WHERE id=?",
@@ -214,6 +232,77 @@ class JobStore:
         rows = [dict(r) for r in await cur.fetchall()]
         eligible = [r for r in rows if is_us_location(r.get("location"))]
         return eligible[:limit]
+
+    async def hybrid_pending_jobs(
+        self,
+        limit: int,
+        local_model: str,
+        local_prompt_version: str,
+        resume_hash: str,
+        escalation_threshold: int,
+        us_only: bool = False,
+    ) -> list[dict]:
+        """Jobs needing a local screen or Claude escalation.
+
+        A current below-threshold local result is terminal for the hybrid
+        pipeline but deliberately does not enter the authoritative scores table.
+        """
+        sql = (
+            "SELECT j.*, l.score AS local_score, l.score AS gemma_score, "
+            "l.rationale AS local_rationale, "
+            "l.missing_skills AS local_missing_skills, l.model AS local_model, "
+            "l.prompt_version AS local_prompt_version, l.resume_hash AS local_resume_hash, "
+            "l.attempts AS local_attempts, l.last_error AS local_last_error "
+            "FROM jobs j LEFT JOIN scores s ON j.id=s.job_id "
+            "LEFT JOIN local_scores l ON j.id=l.job_id "
+            "WHERE j.closed_at IS NULL "
+            "AND (s.job_id IS NULL OR (s.score IS NULL AND s.attempts < 3)) "
+            "AND (l.job_id IS NULL OR l.score IS NULL OR l.model != ? "
+            "OR l.prompt_version != ? OR l.resume_hash != ? OR l.score >= ?) "
+            "ORDER BY j.first_seen_at DESC"
+        )
+        params = (local_model, local_prompt_version, resume_hash, escalation_threshold)
+        cur = await self._db.execute(sql, params)
+        rows = [dict(r) for r in await cur.fetchall()]
+        if us_only:
+            rows = [row for row in rows if is_us_location(row.get("location"))]
+        return rows[:limit]
+
+    async def save_local_score(
+        self,
+        job_id: int,
+        score: int,
+        rationale: str,
+        missing_skills: str,
+        model: str,
+        prompt_version: str,
+        resume_hash: str,
+    ) -> None:
+        now = _now()
+        await self._db.execute(
+            "INSERT INTO local_scores (job_id, score, rationale, missing_skills, model, "
+            "prompt_version, resume_hash, attempts, scored_at) VALUES (?,?,?,?,?,?,?,1,?) "
+            "ON CONFLICT(job_id) DO UPDATE SET score=excluded.score, "
+            "rationale=excluded.rationale, missing_skills=excluded.missing_skills, "
+            "model=excluded.model, prompt_version=excluded.prompt_version, "
+            "resume_hash=excluded.resume_hash, attempts=local_scores.attempts+1, "
+            "scored_at=excluded.scored_at, last_error=NULL",
+            (job_id, score, rationale, missing_skills, model, prompt_version, resume_hash, now),
+        )
+        await self._db.commit()
+
+    async def record_local_score_failure(
+        self, job_id: int, error: str, model: str, prompt_version: str, resume_hash: str
+    ) -> None:
+        await self._db.execute(
+            "INSERT INTO local_scores (job_id, model, prompt_version, resume_hash, attempts, last_error) "
+            "VALUES (?,?,?,?,1,?) ON CONFLICT(job_id) DO UPDATE SET "
+            "model=excluded.model, prompt_version=excluded.prompt_version, "
+            "resume_hash=excluded.resume_hash, attempts=local_scores.attempts+1, "
+            "score=NULL, last_error=excluded.last_error",
+            (job_id, model, prompt_version, resume_hash, error),
+        )
+        await self._db.commit()
 
     async def save_score(
         self,
@@ -431,8 +520,14 @@ class JobStore:
         params.extend([limit, offset])
         cur = await self._db.execute(
             f"SELECT j.*, s.score, s.rationale, s.missing_skills, s.model, "
-            f"s.attempts, s.last_error, c.name AS company_name "
+            f"s.attempts, s.last_error, "
+            f"l.score AS local_score, l.score AS gemma_score, "
+            f"l.rationale AS local_rationale, "
+            f"l.missing_skills AS local_missing_skills, l.model AS local_model, "
+            f"l.prompt_version AS local_prompt_version, l.last_error AS local_last_error, "
+            f"c.name AS company_name "
             f"FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
+            f"LEFT JOIN local_scores l ON j.id = l.job_id "
             f"LEFT JOIN companies c ON c.id = j.company_id{where} "
             f"ORDER BY j.first_seen_at DESC, j.id DESC "
             f"LIMIT ? OFFSET ?",
@@ -444,8 +539,14 @@ class JobStore:
     async def get_job(self, job_id: int) -> dict | None:
         cur = await self._db.execute(
             "SELECT j.*, s.score, s.rationale, s.missing_skills, s.model, "
-            "s.attempts, s.last_error, c.name AS company_name "
+            "s.attempts, s.last_error, "
+            "l.score AS local_score, l.score AS gemma_score, "
+            "l.rationale AS local_rationale, "
+            "l.missing_skills AS local_missing_skills, l.model AS local_model, "
+            "l.prompt_version AS local_prompt_version, l.last_error AS local_last_error, "
+            "c.name AS company_name "
             "FROM jobs j LEFT JOIN scores s ON j.id = s.job_id "
+            "LEFT JOIN local_scores l ON j.id = l.job_id "
             "LEFT JOIN companies c ON c.id = j.company_id "
             "WHERE j.id = ?",
             (job_id,),
@@ -526,9 +627,20 @@ class JobStore:
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
+    async def _drop_stale_local_score(self, job_id: int, new_values: dict) -> None:
+        """Forget the Gemma screen when the text it scored has changed."""
+        if not new_values:
+            return
+        cols = ", ".join(new_values)
+        cur = await self._db.execute(f"SELECT {cols} FROM jobs WHERE id=?", (job_id,))
+        row = await cur.fetchone()
+        if row and any(row[k] != v for k, v in new_values.items()):
+            await self._db.execute("DELETE FROM local_scores WHERE job_id=?", (job_id,))
+
     async def update_job_details(self, job_id: int, details: dict) -> None:
         fields = {k: v for k, v in details.items()
                   if k in ("title", "location", "description") and v}
+        await self._drop_stale_local_score(job_id, fields)
         fields["misses"] = 0
         set_clause = ", ".join(f"{k}=?" for k in fields)
         await self._db.execute(

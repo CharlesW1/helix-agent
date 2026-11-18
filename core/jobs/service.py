@@ -84,6 +84,8 @@ class JobMonitorService:
         summary = {
             "started_at": _now(), "fetched": 0, "new_jobs": 0, "scored": 0,
             "failed": 0, "matched_jobs": 0, "sent": 0, "near_misses_sent": 0,
+            "local_scored": 0, "local_rejected": 0, "local_failed": 0,
+            "local_cached": 0, "escalated": 0,
             "errors": [], "warnings": [],
         }
         logger.info(f"Job monitor run started (source={source})")
@@ -132,12 +134,23 @@ class JobMonitorService:
         else:
             try:
                 resolved_model = cfg.models.resolve(jobs_cfg.scorer_model) if jobs_cfg.scorer_backend == "claude" else jobs_cfg.scorer_model
-                score_result = await matcher.score_pending(
-                    self.store, jobs_cfg, resume_text, prefs_text, combined_hash, resolved_model
-                )
+                if getattr(jobs_cfg, "hybrid_enabled", False):
+                    if jobs_cfg.scorer_backend != "claude":
+                        raise ValueError("hybrid scoring requires scorer_backend='claude'")
+                    score_result = await matcher.score_pending_hybrid(
+                        self.store, jobs_cfg, resume_text, prefs_text, combined_hash, resolved_model
+                    )
+                else:
+                    score_result = await matcher.score_pending(
+                        self.store, jobs_cfg, resume_text, prefs_text, combined_hash, resolved_model
+                    )
                 summary["scored"] = score_result["scored"]
                 summary["failed"] = score_result["failed"]
                 summary["errors"].extend(score_result.get("errors", []))
+                summary["warnings"].extend(score_result.get("warnings", []))
+                for key in ("local_scored", "local_rejected", "local_failed",
+                            "local_cached", "escalated"):
+                    summary[key] = score_result.get(key, 0)
                 if summary["failed"]:
                     message = f"Scoring failed for {summary['failed']} job(s)"
                     summary["errors"].append(message)

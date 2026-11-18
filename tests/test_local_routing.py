@@ -206,6 +206,29 @@ def test_local_env_does_not_change_provider_environment(policy, monkeypatch):
     assert backend._build_env() == original
 
 
+@pytest.mark.asyncio
+async def test_invalid_scoring_output_falls_back_and_preserves_provenance(policy, monkeypatch):
+    cloud = process('[{"job_id":7,"score":83,"_model_provenance":"fake"}]')
+    monkeypatch.setattr(backend, "_ollama_text_only", AsyncMock(return_value="invalid scoring output"))
+    spawn = AsyncMock(return_value=cloud)
+    monkeypatch.setattr(backend.asyncio, "create_subprocess_exec", spawn)
+    from core.jobs.matcher import ClaudeBackend
+    scores = await ClaudeBackend().score_batch("claude-sonnet-4-6", "resume", [{"id":7,"title":"Engineer"}])
+    assert scores[0]["_model_provenance"] == "claude:claude-sonnet-4-6"
+    spawn.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_local_score_provenance_is_not_taken_from_model_output(policy, monkeypatch):
+    raw = backend.ScorerText('[{"job_id":7,"score":83,"_model_provenance":"fake"}]',
+                              "ollama:qwen38-local-100k:latest")
+    monkeypatch.setattr(backend, "_ollama_text_only", AsyncMock(return_value=raw))
+    spawn = AsyncMock()
+    monkeypatch.setattr(backend.asyncio, "create_subprocess_exec", spawn)
+    from core.jobs.matcher import ClaudeBackend
+    scores = await ClaudeBackend().score_batch("claude-sonnet-4-6", "resume", [{"id":7,"title":"Engineer"}])
+    assert scores[0]["_model_provenance"] == "ollama:qwen38-local-100k:latest"
+    spawn.assert_not_awaited()
 
 
 @pytest.mark.asyncio
