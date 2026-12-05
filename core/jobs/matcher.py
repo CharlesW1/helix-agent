@@ -127,6 +127,12 @@ def parse_scores(raw: str):
 
 class ClaudeBackend:
     name = "claude"
+
+    def __init__(self, local_first: bool | None = None):
+        # None follows the global models.local_first policy; False sends
+        # scoring straight to the requested Claude model.
+        self.local_first = local_first
+
     async def preflight(self, model: str):
         return None  # claude -p --model errors on unknown ids; resolve() validates aliases
     async def score_batch(self, model, resume_text, jobs, preferences_text=""):
@@ -137,7 +143,8 @@ class ClaudeBackend:
                     and {item["job_id"] for item in scores} == expected_ids)
         raw = await cli_backend.call_claude_text_only(model, SYSTEM_PROMPT,
                                                       build_user_message(resume_text, jobs, preferences_text),
-                                                      validator=valid_scores)
+                                                      validator=valid_scores,
+                                                      local_first=self.local_first)
         scores = parse_scores(raw)
         if scores is not None:
             for item in scores:
@@ -381,7 +388,7 @@ async def score_pending_hybrid(
     local_prompt, local_prompt_version = load_gemma_hybrid_prompt()
     threshold = cfg.hybrid_escalation_threshold
     local_backend = OllamaBackend(system_prompt=local_prompt, min_context_tokens=100_000)
-    claude_backend = ClaudeBackend()
+    claude_backend = ClaudeBackend(local_first=getattr(cfg, "scorer_local_first", None))
     warnings: list[str] = []
     errors: list[str] = []
 
@@ -494,6 +501,8 @@ async def score_pending_hybrid(
 async def score_pending(store, cfg, resume_text: str, preferences_text: str, combined_hash: str, resolved_model: str = None) -> dict:
     resolved_model = resolved_model or cfg.scorer_model
     backend = get_backend(cfg.scorer_backend)
+    if isinstance(backend, ClaudeBackend):
+        backend = ClaudeBackend(local_first=getattr(cfg, "scorer_local_first", None))
     await backend.preflight(resolved_model)
     resume_hash = combined_hash
     pending = await store.unscored_jobs(cfg.max_scored_per_run,

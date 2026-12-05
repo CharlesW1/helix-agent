@@ -111,10 +111,14 @@ def _is_missing_session(exc: BaseException) -> bool:
     return "No conversation found" in str(exc)
 
 
-async def _route_request(model: str, timeout: int, invoke, heartbeat: bool = False):
+async def _route_request(model: str, timeout: int, invoke, heartbeat: bool = False,
+                         local_first: bool | None = None):
+    """Route a request local-first per the models policy. `local_first`
+    overrides the global policy for one caller (None = follow the policy)."""
     from core.config import get_config
     models = get_config().models
-    if not getattr(models, "local_first", False):
+    use_local = getattr(models, "local_first", False) if local_first is None else local_first
+    if not use_local:
         return await invoke(model, timeout, _build_env())
     local_timeout = models.heartbeat_local_timeout_seconds if heartbeat else models.local_timeout_seconds
     started = time.monotonic()
@@ -303,7 +307,8 @@ async def _invoke_once(
 
 
 async def call_claude_text_only(model_id: str, system: str, user_message: str,
-                                timeout: int = 180, validator=None) -> str:
+                                timeout: int = 180, validator=None,
+                                local_first: bool | None = None) -> str:
     async def attempt(effective_model, effective_timeout, env):
         if validator is not None and env.get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:11434":
             # Structured scoring needs no agent tools or CLI bootstrap. Send
@@ -316,7 +321,7 @@ async def call_claude_text_only(model_id: str, system: str, user_message: str,
         if validator is not None and not validator(text):
             raise RuntimeError("Scorer returned invalid output")
         return text
-    return await _route_request(model_id, timeout, attempt)
+    return await _route_request(model_id, timeout, attempt, local_first=local_first)
 
 
 async def _ollama_text_only(model: str, system: str, user_message: str,

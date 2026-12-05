@@ -336,3 +336,27 @@ async def test_empty_result_fails_only_on_local_model(monkeypatch, result):
                                     {"ANTHROPIC_BASE_URL": "http://127.0.0.1:11434"})
     text, _, _ = await backend._invoke_once("m", "system", "message", ["--session-id", "s"], 180, False, {})
     assert text == ""
+
+
+@pytest.mark.asyncio
+async def test_per_call_override_skips_local_first(policy):
+    attempt = AsyncMock(return_value="cloud")
+    assert await backend._route_request("claude-opus-5-5", 180, attempt, local_first=False) == "cloud"
+    attempt.assert_awaited_once_with("claude-opus-5-5", 180,
+                                     {"PATH": "/bin", "TEST_MARKER": "original"})
+
+
+@pytest.mark.asyncio
+async def test_scorer_local_first_false_sends_scoring_to_claude(policy, monkeypatch):
+    from core.jobs.matcher import ClaudeBackend
+    seen = {}
+
+    async def fake_text_only(model, system, message, validator=None, local_first=None):
+        seen.update(model=model, local_first=local_first)
+        return '[{"job_id": 7, "score": 80, "rationale": "r", "missing_skills": ""}]'
+
+    monkeypatch.setattr(backend, "call_claude_text_only", fake_text_only)
+    scores = await ClaudeBackend(local_first=False).score_batch(
+        "claude-opus-5-5", "resume", [{"id": 7, "title": "Engineer"}])
+    assert scores[0]["score"] == 80
+    assert seen == {"model": "claude-opus-5-5", "local_first": False}

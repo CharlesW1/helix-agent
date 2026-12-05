@@ -2582,3 +2582,72 @@ async def test_failed_migration_leaves_version_unchanged(tmp_path, monkeypatch):
         tables = [r[0] for r in await (await db.execute(
             "SELECT name FROM sqlite_master WHERE name='local_scores'")).fetchall()]
     assert version == len(broken) - 1 and tables == []
+
+
+# --- Google removed-posting page (Dec 2026 layout) and unlisted-job liveness ---
+@pytest.mark.asyncio
+async def test_google_fetch_details_not_found_page():
+    from core.jobs.adapters.custom.google import GoogleCareersAdapter
+    ad = GoogleCareersAdapter()
+    html_text = (FIXTURES / "google_detail_not_found.html").read_text()
+    job = make_job(1, "137359440260014790", url="https://www.google.com/job/x")
+    assert await ad.fetch_details(job, FakeClient(html_text)) == {"closed": True}
+    # The same page for a different requisition id must never close a job.
+    other = make_job(1, "999", url="https://www.google.com/job/999")
+    details = await ad.fetch_details(other, FakeClient(html_text))
+    assert details is None or "closed" not in details
+    # Empty ds:0 without the not-found heading is ambiguous: no closure.
+    blank = html_text.replace("Job not found.", "Loading")
+    details = await ad.fetch_details(job, FakeClient(blank))
+    assert details is None or "closed" not in details
+
+
+@pytest.mark.asyncio
+async def test_check_unlisted_jobs_closes_gone_and_refreshes_live(store, monkeypatch):
+    cid = await store.upsert_company("G", "google", {"queries": ["swe"]})
+    await store.sync_jobs(cid, FetchResult(
+        [make_job(cid, "gone"), make_job(cid, "live"), make_job(cid, "ambiguous"),
+         make_job(cid, "listed")], False, []))
+    await store._db.execute(
+        "UPDATE jobs SET last_seen_at='2020-01-01' WHERE external_id IN ('gone','live','ambiguous')")
+    await store._db.commit()
+    calls = []
+
+    class Adapter:
+        needs_liveness_checks = True
+        async def fetch_details(self, job, client):
+            calls.append(job.external_id)
+            return {"gone": {"closed": True},
+                    "live": {"title": "Still here", "location": "MTV", "description": "d"},
+                    "ambiguous": {"description": "body text only"}}[job.external_id]
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: Adapter())
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
+    companies = [{"id": cid, "adapter": "google"}]
+    summary = {"warnings": []}
+    await service._check_unlisted_jobs(AsyncMock(), companies, summary, "2026-01-01")
+    assert "listed" not in calls                      # seen in this run's listing
+    by_ext = {j["external_id"]: j for j in await store.list_jobs(include_closed=True)}
+    assert by_ext["gone"]["misses"] == 1 and by_ext["gone"]["closed_at"] is None
+    assert by_ext["live"]["last_seen_at"] > "2026-01-01" and by_ext["live"]["misses"] == 0
+    assert by_ext["ambiguous"]["last_seen_at"] == "2020-01-01"
+
+    await service._check_unlisted_jobs(AsyncMock(), companies, summary, "2026-01-01")
+    by_ext = {j["external_id"]: j for j in await store.list_jobs(include_closed=True)}
+    assert by_ext["gone"]["closed_at"] is not None and summary["closed"] == 1
+    assert calls.count("live") == 1                   # refreshed job left the queue
+
+
+@pytest.mark.asyncio
+async def test_check_unlisted_jobs_skips_complete_sources(store, monkeypatch):
+    cid = await store.upsert_company("C", "greenhouse", {"slug": "c"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "a")], True, []))
+
+    class Adapter:  # no needs_liveness_checks flag
+        async def fetch_details(self, job, client):
+            raise AssertionError("complete sources close jobs through listings")
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: Adapter())
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
+    await service._check_unlisted_jobs(AsyncMock(), [{"id": cid, "adapter": "greenhouse"}],
+                                       {"warnings": []}, "2999-01-01")

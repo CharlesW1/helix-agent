@@ -17,6 +17,9 @@ from core.jobs.adapters import get_adapter
 logger = logging.getLogger("helix.jobs")
 
 ENRICH_MAX_PER_RUN = 10
+# Detail fetches per run to re-check open jobs that first-page-only sources
+# (Google) no longer list; a job closes after two consecutive "gone" pages.
+LIVENESS_MAX_PER_RUN = 50
 # Descriptions shorter than this are treated as placeholders worth enriching.
 ENRICH_MIN_DESCRIPTION_CHARS = 200
 
@@ -117,6 +120,7 @@ class JobMonitorService:
                     logger.warning(f"Fetch failed — {message}")
 
             await self._enrich_descriptions(client, enabled, summary)
+            await self._check_unlisted_jobs(client, enabled, summary, summary["started_at"])
 
         try:
             resume_text, prefs_text, combined_hash, warning = await asyncio.to_thread(
@@ -260,6 +264,44 @@ class JobMonitorService:
                     await self.store.update_job_details(job_dict["id"], details)
             except Exception as exc:
                 message = f"Enrichment failed for job #{job_dict['id']}: {exc}"
+                summary["warnings"].append(message)
+                logger.warning(message)
+
+    async def _check_unlisted_jobs(self, client, companies, summary, seen_before: str) -> None:
+        """Re-check open jobs that an incomplete source stopped listing.
+        Explicit "posting removed" pages count a miss (closed on the second);
+        live pages refresh last_seen_at; anything ambiguous changes nothing."""
+        from core.jobs.models import Job
+        adapters = {}
+        for company in companies:
+            try:
+                adapter = get_adapter(company["adapter"])
+            except Exception:
+                continue
+            if getattr(adapter, "needs_liveness_checks", False) and hasattr(adapter, "fetch_details"):
+                adapters[company["id"]] = adapter
+        if not adapters:
+            return
+        jobs = await self.store.jobs_needing_liveness_check(
+            list(adapters), seen_before, LIVENESS_MAX_PER_RUN)
+        for job_dict in jobs:
+            adapter = adapters[job_dict["company_id"]]
+            try:
+                job = Job(**{k: v for k, v in job_dict.items() if k in Job.__annotations__})
+                details = await adapter.fetch_details(job, client)
+                if not details:
+                    continue
+                if details.get("closed"):
+                    if await self.store.record_detail_miss(job_dict["id"]):
+                        summary["closed"] = summary.get("closed", 0) + 1
+                        logger.info(f"Closed job #{job_dict['id']} ({job_dict['title'][:60]}) — "
+                                    "unlisted and the source reports it no longer exists")
+                elif details.get("title") or details.get("location"):
+                    # Only a structured record matching this requisition proves
+                    # it is live; the text-only fallback is ambiguous.
+                    await self.store.mark_job_alive(job_dict["id"])
+            except Exception as exc:
+                message = f"Liveness check failed for job #{job_dict['id']}: {exc}"
                 summary["warnings"].append(message)
                 logger.warning(message)
 

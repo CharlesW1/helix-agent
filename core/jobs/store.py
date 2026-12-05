@@ -649,6 +649,29 @@ class JobStore:
         )
         await self._db.commit()
 
+    async def jobs_needing_liveness_check(self, company_ids: list[int], seen_before: str,
+                                          limit: int) -> list[dict]:
+        """Open jobs from the given companies that the latest listing did not
+        include, least recently seen first (a live check refreshes
+        last_seen_at, so every job gets its turn)."""
+        if not company_ids:
+            return []
+        marks = ",".join("?" * len(company_ids))
+        cur = await self._db.execute(
+            f"SELECT * FROM jobs WHERE closed_at IS NULL AND company_id IN ({marks}) "
+            "AND last_seen_at < ? ORDER BY last_seen_at ASC, id ASC LIMIT ?",
+            (*company_ids, seen_before, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def mark_job_alive(self, job_id: int) -> None:
+        """A detail fetch showed the posting is still live."""
+        await self._db.execute(
+            "UPDATE jobs SET last_seen_at=?, misses=0 WHERE id=? AND closed_at IS NULL",
+            (_now(), job_id),
+        )
+        await self._db.commit()
+
     async def record_detail_miss(self, job_id: int) -> bool:
         """Increment misses; close if >= 2. Returns True if closed."""
         now = _now()

@@ -112,9 +112,24 @@ def _is_error_details(data) -> bool:
         return False
 
 
+_NOT_FOUND_RE = re.compile(r">\s*Job not found\.?\s*<", re.IGNORECASE)
+
+
+def _is_not_found_page(html_text: str, req_id: str, data) -> bool:
+    """True for the current removed-posting page (verified live 2026-12-04):
+    ds:0 decodes to an empty array, the page renders a "Job not found."
+    heading, and the requested requisition id is echoed in the page. All
+    three must hold, so a layout change or a different job never closes."""
+    return (data == [] and bool(_NOT_FOUND_RE.search(html_text))
+            and str(req_id) in html_text)
+
+
 class GoogleCareersAdapter:
     name = "google"
     allowed_hosts = ["www.google.com"]
+    # First-page-only listings never prove a job is gone, so the service
+    # re-checks unlisted open jobs through fetch_details.
+    needs_liveness_checks = True
 
     def config_schema(self, cfg: dict) -> dict:
         queries = (cfg or {}).get("queries") or []
@@ -189,7 +204,7 @@ class GoogleCareersAdapter:
                 meta = _row_meta(row)
                 if meta:
                     return meta
-            elif _is_error_details(data):
+            elif _is_error_details(data) or _is_not_found_page(text, job.external_id, data):
                 return {"closed": True}
         # Fallback: plain body text sliced at the role content heading, which
         # drops nav/boilerplate that would eat the scorer's character budget.

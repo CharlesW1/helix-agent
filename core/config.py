@@ -133,6 +133,9 @@ class JobsConfig(BaseModel):
     hybrid_local_model: str = "gemma4-local-100k:latest"
     hybrid_escalation_threshold: int = 40
     hybrid_local_concurrency: int = 1
+    # Local-first routing for the Claude scorer: None follows models.local_first;
+    # False always scores with scorer_model (e.g. to keep Claude as the judge).
+    scorer_local_first: Optional[bool] = None
 
 
 class CronJob(BaseModel):
