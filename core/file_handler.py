@@ -28,7 +28,7 @@ ALLOWED_EXTENSIONS = {
     ".html", ".htm", ".css", ".scss", ".sass",
     ".sql", ".r",
     # Config / data
-    ".json", ".yaml", ".yml", ".toml", ".ini", ".env",
+    ".json", ".yaml", ".yml", ".toml", ".ini",
     ".xml", ".conf",
     # Documents
     ".pdf",

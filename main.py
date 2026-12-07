@@ -15,6 +15,7 @@ import signal
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 def _get_version() -> str:
     """Derive version from the most recent semantic-version Git tag."""
@@ -206,7 +207,7 @@ async def main():
         except Exception as e:
             logger.error(f"Web UI error: {e}")
 
-    asyncio.create_task(_safe_serve())
+    web_task = asyncio.create_task(_safe_serve(), name="helix-web")
     logger.info(f"Web admin UI starting on http://{cfg.web.host}:{cfg.web.admin_port}")
 
     # ── Channels ────────────────────────────────────────────────────────────
@@ -245,7 +246,7 @@ async def main():
         logger.info("Telegram disabled (set telegram.enabled=true in config to enable)")
 
     # ── Scheduler: heartbeat + user cron jobs ───────────────────────────────
-    first_hb = datetime.now() + timedelta(minutes=5)
+    first_hb = datetime.now(ZoneInfo(cfg.timezone)) + timedelta(minutes=5)
     scheduler.add_job(
         _run_heartbeat_job,
         IntervalTrigger(minutes=cfg.heartbeat_interval_minutes),
@@ -311,7 +312,7 @@ async def main():
         logger.info(f"Received signal {sig}, shutting down...")
         stop_event.set()
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, _handle_signal, sig)
 
@@ -321,6 +322,12 @@ async def main():
     logger.info("Shutting down...")
     scheduler.shutdown(wait=False)
     web_server.should_exit = True
+    try:
+        await asyncio.wait_for(web_task, timeout=5)
+    except asyncio.TimeoutError:
+        logger.warning("Web UI did not stop in time; cancelling")
+    except Exception as e:
+        logger.warning(f"Error stopping web UI: {e}")
     try:
         await queue_manager.stop()
     except Exception as e:

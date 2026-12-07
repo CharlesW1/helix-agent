@@ -152,10 +152,13 @@ class SessionManager:
             ) as cur:
                 row = await cur.fetchone()
 
+            carried_context = None
             if row:
                 session = dict(row)
                 # Check if daily reset is due
                 if _reset_due(session["last_active"], cfg):
+                    # Undelivered context (e.g. job-monitor notes) survives the reset.
+                    carried_context = session.get("pending_context")
                     await self._db.execute(
                         "DELETE FROM sessions WHERE session_id=?",
                         (session["session_id"],),
@@ -176,9 +179,10 @@ class SessionManager:
                 now = _now_ts()
                 await self._db.execute(
                     """INSERT INTO sessions
-                       (session_id, agent_id, channel, peer, created_at, last_active, model, claude_session_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, NULL)""",
-                    (session_id, self.agent_id, channel, peer, now, now, model),
+                       (session_id, agent_id, channel, peer, created_at, last_active, model,
+                        claude_session_id, pending_context)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+                    (session_id, self.agent_id, channel, peer, now, now, model, carried_context),
                 )
                 await self._db.commit()
                 session = {
@@ -314,6 +318,18 @@ class SessionManager:
             )
             await self._db.commit()
 
+    async def restore_pending_context(self, session_id: str, text: str) -> None:
+        """Put undelivered context back, ahead of anything appended since it was popped."""
+        async with self._lock:
+            await self._db.execute(
+                """UPDATE sessions SET pending_context = CASE
+                       WHEN pending_context IS NULL OR pending_context = '' THEN ?
+                       ELSE ? || char(10) || char(10) || pending_context END
+                   WHERE session_id=?""",
+                (text, text, session_id),
+            )
+            await self._db.commit()
+
     async def compact_session(self, session_id: str, summary: str) -> None:
         """Store compaction summary as pending_context, clear claude_session_id, mark compacted."""
         context_block = (
@@ -382,7 +398,7 @@ class SessionManager:
         Awaits the executor write so callers get ordering guarantees and
         exceptions propagate correctly instead of being silently swallowed.
         """
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._append_message_sync, session_id, role, content)
 
     def _read_transcript_sync(self, session_id: str) -> list[dict]:
@@ -411,7 +427,7 @@ class SessionManager:
 
     async def async_read_transcript(self, session_id: str) -> list[dict]:
         """Non-blocking version of read_transcript for use in async coroutines."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._read_transcript_sync, session_id)
 
     def overwrite_transcript(self, session_id: str, messages: list[dict]) -> None:

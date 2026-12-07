@@ -436,7 +436,7 @@ async def handle_slash(
         header = " · ".join(parts) if parts else "empty"
 
         lines = [f"**Task Queue** — {header}\n"]
-        from datetime import datetime as _dt
+        import time as _time
         for t in tasks:
             icon = {"pending": "⏳", "running": "⚙️", "done": "✅", "error": "❌"}.get(t["status"], "?")
             prompt_preview = t["prompt"][:60].rstrip()
@@ -444,7 +444,7 @@ async def handle_slash(
                 prompt_preview += "…"
             age = ""
             if t.get("completed_at"):
-                secs = int(_dt.utcnow().timestamp() - t["completed_at"])
+                secs = int(_time.time() - t["completed_at"])
                 if secs < 3600:
                     age = f" · {secs // 60}m ago"
                 else:

@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 import time
 import uuid
@@ -144,15 +145,39 @@ async def _route_request(model: str, timeout: int, invoke, heartbeat: bool = Fal
         return await invoke(fallback, remaining, _build_env())
 
 
+async def _spawn(cmd: list[str], env: dict):
+    # Own session/process group, so a timeout can kill the CLI's children too
+    # (MCP servers, Bash tools) instead of leaving them holding our pipes.
+    return await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(HELIX_DIR),
+        env=env,
+        start_new_session=True,
+    )
+
+
+def _kill_tree(proc) -> None:
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 async def _communicate(proc, user_message: str, timeout: int):
     try:
         return await asyncio.wait_for(
             proc.communicate(input=user_message.encode("utf-8")), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError):
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _kill_tree(proc)
         await proc.wait()
         raise
 
@@ -191,9 +216,13 @@ class LocalSearchUnavailable(RuntimeError):
     """A successful CLI turn whose WebSearch backend failed."""
 
 
+LOCAL_SEARCH_TOOL = "mcp__helix_web__search"
+
+
 def _has_search_backend_error(events: list[dict]) -> bool:
     # Inspect tool results, never the assistant's prose (which can quote errors).
     search_ids = set()
+    mcp_search_ids = set()
     for event in events:
         blocks = event.get("message", {}).get("content", [])
         if not isinstance(blocks, list):
@@ -201,6 +230,12 @@ def _has_search_backend_error(events: list[dict]) -> bool:
         for block in blocks:
             if block.get("type") == "tool_use" and block.get("name") == "WebSearch":
                 search_ids.add(block.get("id"))
+            if block.get("type") == "tool_use" and block.get("name") == LOCAL_SEARCH_TOOL:
+                mcp_search_ids.add(block.get("id"))
+            # The local MCP search tool reports backend failures as error results.
+            if (block.get("type") == "tool_result" and block.get("is_error")
+                    and block.get("tool_use_id") in mcp_search_ids):
+                return True
             if (block.get("type") == "tool_result"
                     and block.get("tool_use_id") in search_ids):
                 result = event.get("tool_use_result", {})
@@ -293,7 +328,7 @@ async def _invoke_once(
             "--disallowedTools", HEARTBEAT_LOCAL_DENIED,
         ]
     else:
-        search_tool = "mcp__helix_web__search" if local else "WebSearch"
+        search_tool = LOCAL_SEARCH_TOOL if local else "WebSearch"
         cmd += [
             "--allowedTools",
             f"Bash Edit({project_glob}) Read({project_glob}) Write({project_glob}) Grep({project_glob}) WebFetch {search_tool}",
@@ -318,14 +353,7 @@ async def _invoke_once(
 
     logger.debug(f"CLI call: model={model}, session_args={session_args}, msg_len={len(user_message)}")
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(HELIX_DIR),
-        env=env,
-    )
+    proc = await _spawn(cmd, env)
 
     stdout, stderr = await _communicate(proc, user_message, timeout)
 
@@ -440,14 +468,7 @@ async def _text_only_once(model_id: str, system: str, user_message: str,
         "--disallowedTools", "Bash,Edit,Read,Write,Grep,Glob,WebFetch,WebSearch,NotebookEdit",
     ]
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=str(HELIX_DIR),
-        env=env,
-    )
+    proc = await _spawn(cmd, env)
 
     stdout, stderr = await _communicate(proc, user_message, timeout)
 

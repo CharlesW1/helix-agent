@@ -8,7 +8,6 @@ NO_REPLY sentinel suppresses responses (heartbeat use).
 
 import asyncio
 import logging
-import traceback
 import weakref
 from typing import AsyncGenerator, Optional
 
@@ -20,6 +19,13 @@ from core.cli_backend import call_claude
 logger = logging.getLogger("helix.agent")
 
 NO_REPLY = "NO_REPLY"
+# Yielded by run() when a turn fails. channels/discord_adapter.AGENT_ERROR_REPLY
+# and the Telegram adapter use the same text, so keep them in sync.
+AGENT_ERROR_TEXT = "Something went wrong. Please try again."
+
+
+class AgentTurnError(RuntimeError):
+    """The agent turn failed (as opposed to returning an empty or NO_REPLY reply)."""
 
 
 class AgentLoop:
@@ -49,7 +55,6 @@ class AgentLoop:
         Yields NO_REPLY sentinel if response should be suppressed.
         allow_bash=False omits the Bash tool — used for non-owner senders.
         """
-        get_config()
         async with self._get_lock(f"{channel}:{peer}"):
             session = await self.session_manager.get_or_create(channel, peer)
             session_id = session["session_id"]
@@ -59,21 +64,33 @@ class AgentLoop:
             try:
                 system = build_system_prompt(is_new_session=is_new_session, persona=persona)
 
-                # Inject context from previous session if a model switch just happened
-                if is_new_session:
-                    pending = await self.session_manager.pop_pending_context(session_id)
-                    if pending:
-                        user_message = f"{pending}\n\n{user_message}"
+                # Deliver pending context (model-switch carry-over, compaction
+                # summary, job-monitor notes). Model switch and compaction clear
+                # claude_session_id, so their context always lands on a new
+                # session; job notes can arrive mid-session, so pop every turn.
+                pending = await self.session_manager.pop_pending_context(session_id)
+                if pending:
+                    user_message = f"{pending}\n\n{user_message}"
 
-                response_text, used_session_id, usage = await call_claude(
-                    model=model_id,
-                    system=system,
-                    user_message=user_message,
-                    claude_session_id=claude_session_id,
-                    is_new_session=is_new_session,
-                    allow_bash=allow_bash,
-                    heartbeat=heartbeat,
-                )
+                try:
+                    response_text, used_session_id, usage = await call_claude(
+                        model=model_id,
+                        system=system,
+                        user_message=user_message,
+                        claude_session_id=claude_session_id,
+                        is_new_session=is_new_session,
+                        allow_bash=allow_bash,
+                        heartbeat=heartbeat,
+                    )
+                except BaseException:
+                    # The model never saw the pending context; put it back so
+                    # the next turn delivers it (also on cancellation).
+                    if pending:
+                        try:
+                            await self.session_manager.restore_pending_context(session_id, pending)
+                        except Exception:
+                            logger.exception("Failed to restore pending context [%s:%s]", channel, peer)
+                    raise
 
                 # Persist claude_session_id if new or changed (fresh start or resume fallback)
                 if used_session_id and used_session_id != claude_session_id:
@@ -91,24 +108,35 @@ class AgentLoop:
 
                 yield response_text
 
-            except Exception as e:
-                logger.error(f"Agent loop error [{channel}:{peer}]: {e}\n{traceback.format_exc()}")
-                logger.error(f"Full traceback: {traceback.format_exc()}")
-                yield "Something went wrong. Please try again."
+            except Exception:
+                logger.exception("Agent loop error [%s:%s]", channel, peer)
+                yield AGENT_ERROR_TEXT
 
-    async def _collect(self, channel: str, peer: str, message: str, model: str = None, allow_bash: bool = True, heartbeat: bool = False) -> Optional[str]:
-        """Run agent and collect full response. Returns None for NO_REPLY/errors."""
+    async def _collect(self, channel: str, peer: str, message: str, model: str = None,
+                       allow_bash: bool = True, heartbeat: bool = False,
+                       raise_on_error: bool = False) -> Optional[str]:
+        """Run agent and collect full response. Returns None for empty/NO_REPLY.
+
+        A failed turn also returns None unless raise_on_error=True, in which
+        case it raises AgentTurnError so callers can tell failure from silence.
+        """
         try:
             parts = []
             async for chunk in self.run(channel, peer, message, model_override=model, allow_bash=allow_bash, heartbeat=heartbeat):
                 parts.append(chunk)
-            full = "".join(parts)
-            if not full.strip() or full.strip().startswith(NO_REPLY) or "Something went wrong" in full:
-                return None
-            return full
         except Exception as e:
             logger.warning(f"Agent error [{channel}:{peer}]: {e}")
+            if raise_on_error:
+                raise AgentTurnError(str(e) or type(e).__name__) from e
             return None
+        full = "".join(parts)
+        if full.strip() == AGENT_ERROR_TEXT:
+            if raise_on_error:
+                raise AgentTurnError("Agent turn failed (see logs)")
+            return None
+        if not full.strip() or full.strip().startswith(NO_REPLY):
+            return None
+        return full
 
     async def run_heartbeat(self, channel: str, peer: str) -> Optional[str]:
         """Silent heartbeat turn. Returns response or None if NO_REPLY."""

@@ -137,7 +137,7 @@ def list_skills(workspace_path: str) -> list[dict]:
         if entry.is_symlink() or not entry.is_dir():
             continue
         try:
-            skill_file = skill_path(workspace_path, entry.name)
+            skill_path(workspace_path, entry.name)  # validates the skill id
             content = _read_content(workspace_path, entry.name)
         except (ValueError, OSError):
             continue

@@ -18,8 +18,8 @@ import asyncio
 import logging
 import re
 import sqlite3
+import time
 import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -142,6 +142,15 @@ class QueueManager:
         except Exception as exc:
             logger.error(f"Unexpected migration error: {exc}", exc_info=True)
             raise
+        # A task still 'running' here was cut off by a stop or crash; the
+        # processor only picks 'pending' rows, so it would never finish.
+        async with self._db.execute(
+            """UPDATE task_queue SET status='error', error='interrupted', completed_at=?
+               WHERE status='running'""",
+            (time.time(),),
+        ) as cur:
+            if cur.rowcount:
+                logger.warning("Marked %d interrupted task(s) as error", cur.rowcount)
         await self._db.commit()
         self._processor_task = asyncio.create_task(
             self._process_loop(), name="helix-queue-processor"
@@ -191,7 +200,7 @@ class QueueManager:
                 return None
 
             task_id = uuid.uuid4().hex[:8]
-            now = datetime.utcnow().timestamp()
+            now = time.time()
             await self._db.execute(
                 """INSERT INTO task_queue
                    (id, prompt, channel, peer, model, status, created_at, allow_bash)
@@ -286,7 +295,7 @@ class QueueManager:
             if not row:
                 return
             task = dict(row)
-            now = datetime.utcnow().timestamp()
+            now = time.time()
             await self._db.execute(
                 "UPDATE task_queue SET status='running', started_at=? WHERE id=?",
                 (now, task["id"]),
@@ -302,13 +311,14 @@ class QueueManager:
         try:
             allow_bash = bool(task["allow_bash"])
             result = await self._agent_loop._collect(
-                "queue", task["id"], wrapped_prompt, model, allow_bash=allow_bash
+                "queue", task["id"], wrapped_prompt, model, allow_bash=allow_bash,
+                raise_on_error=True,
             )
             if result is None:
                 result = "(no response)"
 
             summary = extract_summary(result)
-            now = datetime.utcnow().timestamp()
+            now = time.time()
 
             async with self._lock:
                 await self._db.execute(
@@ -325,7 +335,7 @@ class QueueManager:
         except Exception as exc:
             error_msg = str(exc)
             logger.error("Task %s failed: %s", task["id"], error_msg, exc_info=True)
-            now = datetime.utcnow().timestamp()
+            now = time.time()
             async with self._lock:
                 await self._db.execute(
                     """UPDATE task_queue
