@@ -89,3 +89,63 @@ def test_skill_api_requires_auth_and_valid_typed_input(skill_api, tmp_path):
     assert skill_api.put('/api/skills/sample', json={}, headers=headers).status_code == 422
     assert (tmp_path / 'skills/sample/SKILL.md').read_text() == '# Original'
     assert skill_api.put('/api/skills/sample', json={'content': 'é' * (skills.MAX_SKILL_BYTES // 2 + 1)}, headers=headers).status_code == 422
+
+
+@pytest.mark.parametrize('kind', ['directory', 'fifo', 'hardlink'])
+def test_skill_special_files_are_rejected_without_modifying_target(tmp_path, kind):
+    import os
+    folder = tmp_path / 'skills/sample'
+    folder.mkdir(parents=True)
+    target = folder / 'SKILL.md'
+    original = tmp_path / 'original'
+    original.write_text('keep')
+    if kind == 'directory':
+        target.mkdir()
+    elif kind == 'fifo':
+        os.mkfifo(target)
+    else:
+        os.link(original, target)
+    for action in [lambda: skills.read_skill(str(tmp_path), 'sample'),
+                   lambda: skills.write_skill(str(tmp_path), 'sample', 'replace')]:
+        with pytest.raises(ValueError, match='regular'):
+            action()
+    assert skills.list_skills(str(tmp_path)) == []
+    assert original.read_text() == 'keep'
+
+
+def test_rejected_content_does_not_create_skill_directory(tmp_path):
+    with pytest.raises(ValueError):
+        skills.create_skill(str(tmp_path), 'large', content='x' * (skills.MAX_SKILL_BYTES + 1))
+    assert not (tmp_path / 'skills/large').exists()
+
+
+def test_long_skill_name_has_usable_identifier(tmp_path):
+    result = skills.create_skill(str(tmp_path), 'a' * 100)
+    assert len(result['id']) == 64
+    assert skills.read_skill(str(tmp_path), result['id'])['name'] == 'a' * 100
+
+
+def test_swapped_symlink_is_rejected_at_open(tmp_path, monkeypatch):
+    original = tmp_path / 'secret'
+    original.write_text('keep')
+    skills.create_skill(str(tmp_path), 'sample', content='original')
+    real_open = skills.os.open
+    def swap(path, flags, *args, **kwargs):
+        if path == 'SKILL.md':
+            target = tmp_path / 'skills/sample/SKILL.md'
+            target.unlink()
+            target.symlink_to(original)
+        return real_open(path, flags, *args, **kwargs)
+    monkeypatch.setattr(skills.os, 'open', swap)
+    with pytest.raises(ValueError, match='symlink'):
+        skills.write_skill(str(tmp_path), 'sample', 'overwrite')
+    assert original.read_text() == 'keep'
+
+
+@pytest.mark.asyncio
+async def test_skill_new_without_name_returns_usage(tmp_path, monkeypatch):
+    from channels import slash_commands
+    monkeypatch.setattr(slash_commands, 'get_config', lambda: SimpleNamespace(workspace_path=str(tmp_path)))
+    reply = AsyncMock()
+    await slash_commands.handle_slash('/skill new', 'discord', 'owner', None, None, reply)
+    assert 'Usage:' in reply.call_args.args[0]

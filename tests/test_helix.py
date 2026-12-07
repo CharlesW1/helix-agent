@@ -45,6 +45,16 @@ try:
 except ImportError:
     _HAS_REAL_DISCORD = False
 
+try:
+    import telegram as _real_telegram
+    import telegram.ext
+    import telegram.constants
+    _HAS_REAL_TELEGRAM = True
+except ImportError:
+    _HAS_REAL_TELEGRAM = False
+
+import core.file_handler
+
 # ---------------------------------------------------------------------------
 # Import the real security.auth BEFORE the "security" stub section runs, for
 # the same reason as FastAPI/discord above: the stub guard below only checks
@@ -188,13 +198,6 @@ if "security.auth" not in sys.modules:
     sec_auth = _stub_module("security.auth")
     sec_auth.AuthManager = MagicMock
 
-if "core.file_handler" not in sys.modules:
-    file_handler = _stub_module("core.file_handler")
-    file_handler.validate_file = MagicMock(return_value=None)
-    file_handler.save_file = MagicMock(return_value=None)
-    file_handler.cleanup_file = MagicMock()
-    file_handler.build_file_context = MagicMock(side_effect=lambda path, msg: msg)
-
 if "security.input_validator" not in sys.modules:
     sec_iv = _stub_module("security.input_validator")
     # Stub: all messages pass through clean (no warnings) in the test environment.
@@ -284,18 +287,18 @@ for _name in ["discord", "discord.ext", "discord.ext.commands", "telegram", "tel
     if _name not in sys.modules:
         _stub_module(_name)
 
-if "discord" in sys.modules:
+if not _HAS_REAL_DISCORD:
     discord_mod = sys.modules["discord"]
     discord_mod.Message = MagicMock
     discord_mod.DMChannel = MagicMock
     discord_mod.Client = MagicMock
     discord_mod.Intents = MagicMock()
 
-if "telegram" in sys.modules:
+if not _HAS_REAL_TELEGRAM:
     telegram_mod = sys.modules["telegram"]
     telegram_mod.Update = MagicMock
 
-if "telegram.ext" in sys.modules:
+if not _HAS_REAL_TELEGRAM:
     telegram_ext_mod = sys.modules["telegram.ext"]
     telegram_ext_mod.ApplicationBuilder = MagicMock
     telegram_ext_mod.MessageHandler = MagicMock

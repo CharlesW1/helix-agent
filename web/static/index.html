@@ -1501,7 +1501,7 @@
             <span class="text-xs font-mono text-slate-500 flex-1 truncate" x-text="selectedSkillPath || selectedSkillId"></span>
             <span x-show="skillUnsaved" class="text-xs text-amber-500 flex-shrink-0">● unsaved</span>
             <span x-show="skillSaved" class="text-xs text-emerald-400 flex-shrink-0">✓ saved</span>
-            <button @click="saveSkill()" :disabled="skillSaving || !skillUnsaved"
+            <button @click="saveSkill()" :disabled="skillSaving || skillLoading || !skillUnsaved"
               class="btn-primary px-3 py-1.5 text-xs flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
               x-text="skillSaving ? 'Saving…' : 'Save'"></button>
           </div>
@@ -1692,6 +1692,8 @@ function helixApp() {
     skillContent: '',
     skillOriginalContent: '',
     skillSaving: false,
+    skillLoading: false,
+    skillLoadId: 0,
     skillSaved: false,
     skillUnsaved: false,
     skillError: '',
@@ -2169,7 +2171,14 @@ function helixApp() {
       finally { this.skillsLoading = false; }
     },
 
+    skillApiError(data, fallback) {
+      if (Array.isArray(data.detail)) return data.detail.map(e => `${(e.loc || []).join(".")}: ${e.msg}`).join("; ");
+      return data.detail || fallback;
+    },
+
     async openSkill(skillId) {
+      const loadId = ++this.skillLoadId;
+      this.skillLoading = true;
       this.selectedSkillId = skillId;
       this.skillContent = '';
       this.skillOriginalContent = '';
@@ -2181,15 +2190,19 @@ function helixApp() {
         const r = await this.api(`/api/skills/${encodeURIComponent(skillId)}`);
         if (r.ok) {
           const data = await r.json();
+          if (loadId !== this.skillLoadId) return;
           this.selectedSkillPath = data.path;
           this.skillContent = data.content;
           this.skillOriginalContent = data.content;
         } else {
           const data = await r.json().catch(() => ({}));
-          this.skillError = data.detail || 'Failed to load skill';
+          if (loadId !== this.skillLoadId) return;
+          this.skillError = this.skillApiError(data, 'Failed to load skill');
         }
       } catch (e) {
-        this.skillError = e.message;
+        if (loadId === this.skillLoadId) this.skillError = e.message;
+      } finally {
+        if (loadId === this.skillLoadId) this.skillLoading = false;
       }
     },
 
@@ -2209,30 +2222,32 @@ function helixApp() {
         setTimeout(() => this.skillCreateMessage = '', 2500);
       } else {
         const data = await r.json().catch(() => ({}));
-        alert(`Failed to create skill: ${data.detail || 'Unknown error'}`);
+        alert(`Failed to create skill: ${this.skillApiError(data, 'Unknown error')}`);
       }
     },
 
     async saveSkill() {
-      if (!this.selectedSkillId || this.skillSaving) return;
+      if (!this.selectedSkillId || this.skillSaving || this.skillLoading) return;
+      const skillId = this.selectedSkillId, content = this.skillContent, loadId = this.skillLoadId;
       this.skillSaving = true;
       this.skillSaved = false;
       try {
-        const r = await this.api(`/api/skills/${encodeURIComponent(this.selectedSkillId)}`, {
+        const r = await this.api(`/api/skills/${encodeURIComponent(skillId)}`, {
           method: 'PUT',
-          body: JSON.stringify({ content: this.skillContent }),
+          body: JSON.stringify({ content }),
         });
         if (r.ok) {
           const data = await r.json();
+          if (loadId !== this.skillLoadId) return;
           this.selectedSkillPath = data.path;
-          this.skillOriginalContent = this.skillContent;
-          this.skillUnsaved = false;
-          this.skillSaved = true;
+          this.skillOriginalContent = content;
+          this.skillUnsaved = this.skillContent !== content;
+          this.skillSaved = !this.skillUnsaved;
           await this.loadSkills();
           setTimeout(() => this.skillSaved = false, 2000);
         } else {
           const data = await r.json().catch(() => ({}));
-          alert(`Save failed: ${data.detail || 'Unknown error'}`);
+          alert(`Save failed: ${this.skillApiError(data, 'Unknown error')}`);
         }
       } catch (e) {
         alert(`Save error: ${e.message}`);

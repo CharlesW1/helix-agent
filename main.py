@@ -22,7 +22,9 @@ def _get_version() -> str:
     import subprocess
     try:
         tag = subprocess.check_output(
-            ["git", "describe", "--tags", "--abbrev=0"],
+            ["git", "describe", "--tags", "--abbrev=0",
+             "--match", "v[0-9]*.[0-9]*.[0-9]*",
+             "--match", "[0-9]*.[0-9]*.[0-9]*"],
             cwd=Path(__file__).parent,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -31,6 +33,19 @@ def _get_version() -> str:
         if match:
             return match.group(1)
     except Exception:
+        pass
+    # Forks and source archives may not have release tags. Preserve the
+    # previous commit-message fallback for tagless clones.
+    try:
+        log = subprocess.check_output(
+            ["git", "log", "--format=%s", "-500"],
+            cwd=Path(__file__).parent, stderr=subprocess.DEVNULL, text=True,
+        )
+        for line in log.splitlines():
+            match = re.search(r"\bv(\d+\.\d+\.\d+)\b", line)
+            if match:
+                return match.group(1)
+    except (OSError, subprocess.SubprocessError):
         pass
     return "unknown"
 

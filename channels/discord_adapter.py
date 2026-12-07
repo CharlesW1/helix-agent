@@ -466,11 +466,12 @@ class DiscordAdapter(ChannelAdapter):
                 sender_name=sender_name, content_preview=command_str[:200],
             )
 
-        await interaction.response.defer(thinking=True)
+        private_skill = command_str.split(None, 1)[0].lower() in {"/skill", "/skills"}
+        await interaction.response.defer(thinking=True, ephemeral=private_skill)
 
         async def send_fn(text: str) -> None:
             for part in self._split_message(text):
-                await interaction.followup.send(part, suppress_embeds=True)
+                await interaction.followup.send(part, suppress_embeds=True, ephemeral=private_skill)
             if self.audit_logger:
                 self.audit_logger.log(
                     "message_sent", channel="discord", sender_id=sender_id, content_preview=text[:200]

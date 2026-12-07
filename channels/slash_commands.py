@@ -313,6 +313,9 @@ async def handle_slash(
             await send_fn("⛔ The /skill and /skills commands are owner-only.")
             return True
         skill_args = args.strip()
+        if skill_args.lower() == "new":
+            await send_fn("Usage: `/skill new <name>`")
+            return True
         if cmd == "/skills" and not skill_args:
             try:
                 skills = list_skills(cfg.workspace_path)

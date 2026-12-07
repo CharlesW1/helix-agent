@@ -4,6 +4,9 @@ Workspace-backed helper for user-defined skills stored at skills/<id>/SKILL.md.
 """
 
 import os
+import errno
+import stat
+from contextlib import contextmanager
 import re
 from pathlib import Path
 
@@ -34,7 +37,7 @@ def validate_skill_id(skill_id: str) -> str:
 def slugify_skill_name(name: str) -> str:
     normalized = re.sub(r"[^a-zA-Z0-9_-]+", "-", (name or "").strip().lower())
     normalized = re.sub(r"-{2,}", "-", normalized).strip("-_")
-    return validate_skill_id(normalized or "skill")
+    return validate_skill_id(normalized[:64].rstrip("-_") or "skill")
 
 
 def _skill_dir(workspace_path: str, skill_id: str) -> Path:
@@ -57,9 +60,49 @@ def skill_path(workspace_path: str, skill_id: str) -> Path:
     return path
 
 
-def _read_content(path: Path) -> str:
-    with path.open("rb") as source:
-        data = source.read(MAX_SKILL_BYTES + 1)
+@contextmanager
+def _open_skill(workspace_path: str, skill_id: str, flags: int, create: bool = False):
+    """Anchor each component to an open directory; never follow symlinks."""
+    skill_id = validate_skill_id(skill_id)
+    descriptors = []
+    try:
+        workspace_fd = os.open(workspace_path, os.O_RDONLY | os.O_DIRECTORY)
+        descriptors.append(workspace_fd)
+        try:
+            os.mkdir(SKILLS_DIR, mode=0o700, dir_fd=workspace_fd)
+        except FileExistsError:
+            pass
+        root_fd = os.open(SKILLS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                          dir_fd=workspace_fd)
+        descriptors.append(root_fd)
+        if create:
+            try:
+                os.mkdir(skill_id, mode=0o700, dir_fd=root_fd)
+            except FileExistsError:
+                pass
+        folder_fd = os.open(skill_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=root_fd)
+        descriptors.append(folder_fd)
+        fd = os.open(SKILL_FILE, flags | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     mode=0o600, dir_fd=folder_fd)
+        descriptors.append(fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Skill must be a regular file with no hard links")
+        yield fd
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO):
+            raise ValueError("Skill path must use regular files and directories, not symlinks") from exc
+        raise
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
+def _read_content(workspace_path: str, skill_id: str) -> str:
+    with _open_skill(workspace_path, skill_id, os.O_RDONLY) as fd:
+        with os.fdopen(os.dup(fd), "rb") as source:
+            data = source.read(MAX_SKILL_BYTES + 1)
     if len(data) > MAX_SKILL_BYTES:
         raise ValueError("Skill content exceeds 512 KB")
     return data.decode("utf-8", errors="replace")
@@ -95,7 +138,7 @@ def list_skills(workspace_path: str) -> list[dict]:
             continue
         try:
             skill_file = skill_path(workspace_path, entry.name)
-            content = _read_content(skill_file)
+            content = _read_content(workspace_path, entry.name)
         except (ValueError, OSError):
             continue
         items.append(
@@ -113,7 +156,7 @@ def read_skill(workspace_path: str, skill_id: str) -> dict:
     path = skill_path(workspace_path, skill_id)
     if not path.exists():
         raise FileNotFoundError("Skill not found")
-    content = _read_content(path)
+    content = _read_content(workspace_path, skill_id)
     normalized = validate_skill_id(skill_id)
     return {
         "id": normalized,
@@ -144,12 +187,11 @@ def create_skill(workspace_path: str, name: str, description: str = "", content:
     path = skill_path(workspace_path, skill_id)
     if path.exists():
         raise FileExistsError("Skill already exists")
-    path.parent.mkdir(parents=True, exist_ok=True)
     body = content if content.strip() else scaffold_skill_content(name=name.strip(), description=description)
     _validate_content(body)
-    with path.open("x", encoding="utf-8") as target:
-        target.write(body)
-    os.chmod(path, 0o600)
+    with _open_skill(workspace_path, skill_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL, create=True) as fd:
+        with os.fdopen(os.dup(fd), "w", encoding="utf-8") as target:
+            target.write(body)
     return read_skill(workspace_path, skill_id)
 
 
@@ -158,5 +200,8 @@ def write_skill(workspace_path: str, skill_id: str, content: str) -> dict:
     path = skill_path(workspace_path, skill_id)
     if not path.exists():
         raise FileNotFoundError("Skill not found")
-    path.write_text(content, encoding="utf-8")
+    with _open_skill(workspace_path, skill_id, os.O_WRONLY) as fd:
+        os.ftruncate(fd, 0)
+        with os.fdopen(os.dup(fd), "w", encoding="utf-8") as target:
+            target.write(content)
     return read_skill(workspace_path, skill_id)
