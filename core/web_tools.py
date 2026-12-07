@@ -28,12 +28,19 @@ def search(
     query = query.strip()
     if not query:
         raise ValueError("Search query must not be blank")
-    try:
-        results = DDGS(timeout=15).text(query, max_results=max_results)
-    except DDGSException as exc:
-        if str(exc) == "No results found.":
-            return {"query": query, "sources": []}
-        raise RuntimeError(f"{SEARCH_UNAVAILABLE}: {exc}") from exc
+    # ddgs reports "No results found." both for truly empty queries and for
+    # engines that silently return nothing (several of its random "auto" picks
+    # often do), so retry once with a fresh pick before answering with nothing.
+    for attempt in range(2):
+        try:
+            results = DDGS(timeout=15).text(query, max_results=max_results)
+            break
+        except DDGSException as exc:
+            if str(exc) != "No results found.":
+                raise RuntimeError(f"{SEARCH_UNAVAILABLE}: {exc}") from exc
+            if attempt:
+                return {"query": query, "sources": [],
+                        "note": "No results found. Try rephrasing the query."}
     sources = []
     for result in results[:max_results]:
         url = result.get("href", "")

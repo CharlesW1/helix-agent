@@ -348,7 +348,18 @@ def test_web_tools_no_results_is_empty_and_outage_is_marked(monkeypatch):
             raise self.exc
 
     monkeypatch.setattr(web_tools, "DDGS", Fake(DDGSException("No results found.")))
-    assert web_tools.search("obscure", 3) == {"query": "obscure", "sources": []}
+    assert web_tools.search("obscure", 3)["sources"] == []
+
+    class Flaky(Fake):
+        calls = 0
+        def text(self, query, max_results):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise DDGSException("No results found.")
+            return [{"href": "https://docs.python.org/", "title": "Docs", "body": "b"}]
+
+    monkeypatch.setattr(web_tools, "DDGS", Flaky(None))
+    assert web_tools.search("python", 3)["sources"][0]["url"] == "https://docs.python.org/"
     monkeypatch.setattr(web_tools, "DDGS", Fake(DDGSException("https://x 429 Ratelimit")))
     with pytest.raises(RuntimeError, match=backend.SEARCH_UNAVAILABLE):
         web_tools.search("query", 3)
