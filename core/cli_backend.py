@@ -413,6 +413,11 @@ async def _invoke_once(
     return data.get("result") or "", data.get("session_id", ""), usage
 
 
+class InvalidScorerOutput(RuntimeError):
+    """The scorer answered, but its reply failed validation. A per-request
+    failure (retire the job), not a provider outage."""
+
+
 async def call_claude_text_only(model_id: str, system: str, user_message: str,
                                 timeout: int = 180, validator=None,
                                 local_first: bool | None = None) -> str:
@@ -426,7 +431,7 @@ async def call_claude_text_only(model_id: str, system: str, user_message: str,
             text = await _text_only_once(effective_model, system, user_message,
                                          effective_timeout, env)
         if validator is not None and not validator(text):
-            raise RuntimeError("Scorer returned invalid output")
+            raise InvalidScorerOutput("Scorer returned invalid output")
         return text
     return await _route_request(model_id, timeout, attempt, local_first=local_first)
 

@@ -2651,3 +2651,196 @@ async def test_check_unlisted_jobs_skips_complete_sources(store, monkeypatch):
     service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
     await service._check_unlisted_jobs(AsyncMock(), [{"id": cid, "adapter": "greenhouse"}],
                                        {"warnings": []}, "2999-01-01")
+
+
+# --- Review fixes: per-job scorer failures, liveness double-count, Google queries ---
+async def _score_row(store, job_id):
+    cur = await store._db.execute("SELECT score, attempts FROM scores WHERE job_id=?", (job_id,))
+    return await cur.fetchone()
+
+
+def _per_job_backend(poison_ext, exc):
+    backend = AsyncMock()
+    backend.name = "claude"
+    backend.preflight.return_value = None
+
+    async def mock_score(model, resume, job_list, prefs=""):
+        job = job_list[0]
+        if job["external_id"] == poison_ext:
+            raise exc
+        return [{"job_id": job["id"], "score": 80, "rationale": "r", "missing_skills": ""}]
+
+    backend.score_batch.side_effect = mock_score
+    return backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_kind", ["invalid_output", "context"])
+async def test_per_job_scorer_failure_retires_poison_job(store, exc_kind):
+    from core.cli_backend import InvalidScorerOutput
+    exc = (InvalidScorerOutput("Scorer returned invalid output") if exc_kind == "invalid_output"
+           else matcher.OllamaContextError("job too large"))
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, f"r{i}") for i in range(3)], True, []))
+    ids = {j["external_id"]: j["id"] for j in await store.list_jobs()}
+    backend = _per_job_backend("r1", exc)
+    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test", scorer_concurrency=3)
+
+    with patch("core.jobs.matcher.get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
+    assert out["scored"] == 2 and out["failed"] == 1 and not out.get("errors")
+    assert (await _score_row(store, ids["r0"]))["score"] == 80
+    assert (await _score_row(store, ids["r2"]))["score"] == 80
+    assert (await _score_row(store, ids["r1"]))["attempts"] == 1
+
+    with patch("core.jobs.matcher.get_backend", return_value=backend):
+        for _ in range(2):
+            await matcher.score_pending(store, cfg, "resume", "", "hash1")
+    assert (await _score_row(store, ids["r1"]))["attempts"] == 3
+    assert ids["r1"] not in [j["id"] for j in await store.unscored_jobs(100)]
+
+
+@pytest.mark.asyncio
+async def test_outage_stops_pass_without_burning_attempts(store):
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r0"), make_job(cid, "r1")], True, []))
+    ids = {j["external_id"]: j["id"] for j in await store.list_jobs()}
+    backend = _per_job_backend("r1", RuntimeError("claude CLI exit 1: rate limited"))
+    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test", scorer_concurrency=2)
+    with patch("core.jobs.matcher.get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
+    assert "rate limited" in out["errors"][0]
+    assert await _score_row(store, ids["r1"]) is None   # no attempt burned
+    assert (await _score_row(store, ids["r0"]))["score"] == 80
+
+
+@pytest.mark.asyncio
+async def test_invalid_output_on_soft_retry_is_per_job(store):
+    from core.cli_backend import InvalidScorerOutput
+    cid = await store.upsert_company("A", "greenhouse", {"slug": "a"})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "r0"), make_job(cid, "r1")], True, []))
+    ids = {j["external_id"]: j["id"] for j in await store.list_jobs()}
+    backend = AsyncMock()
+    backend.name = "claude"
+    backend.preflight.return_value = None
+    calls = {"r0": 0}
+
+    async def mock_score(model, resume, job_list, prefs=""):
+        job = job_list[0]
+        if job["external_id"] == "r0":
+            calls["r0"] += 1
+            if calls["r0"] == 1:
+                return None             # triggers the soft retry
+            raise InvalidScorerOutput("Scorer returned invalid output")
+        return [{"job_id": job["id"], "score": 70, "rationale": "r", "missing_skills": ""}]
+
+    backend.score_batch.side_effect = mock_score
+    cfg = make_jobs_cfg(scorer_backend="claude", scorer_model="test", scorer_concurrency=1)
+    with patch("core.jobs.matcher.get_backend", return_value=backend):
+        out = await matcher.score_pending(store, cfg, "resume", "", "hash1")
+    assert out == {"scored": 1, "failed": 1}
+    assert (await _score_row(store, ids["r0"]))["attempts"] == 1
+    assert (await _score_row(store, ids["r1"]))["score"] == 70
+
+
+@pytest.mark.asyncio
+async def test_call_claude_text_only_raises_invalid_scorer_output():
+    from core import cli_backend
+    with patch("core.cli_backend._text_only_once", AsyncMock(return_value="not json")):
+        with pytest.raises(cli_backend.InvalidScorerOutput):
+            await cli_backend.call_claude_text_only(
+                "m", "sys", "user", validator=lambda _: False, local_first=False)
+
+
+@pytest.mark.asyncio
+async def test_run_liveness_skips_enriched_jobs_and_failed_companies(store, monkeypatch, tmp_path):
+    good = await store.upsert_company("G", "google", {"queries": ["swe"]})
+    bad = await store.upsert_company("B", "google", {"queries": ["pm"]})
+    part = await store.upsert_company("P", "google", {"queries": ["tpm"]})
+    await store.sync_jobs(good, FetchResult(
+        [make_job(good, "gone", description="short")], False, []))
+    await store.sync_jobs(bad, FetchResult([make_job(bad, "b1", description="x" * 250)], False, []))
+    await store.sync_jobs(part, FetchResult([make_job(part, "p1", description="x" * 250)], False, []))
+    await store._db.execute("UPDATE jobs SET last_seen_at='2020-01-01'")
+    await store._db.commit()
+    calls = []
+
+    class Adapter:
+        needs_liveness_checks = True
+        async def fetch(self, cfg, client):
+            if cfg["queries"] == ["pm"]:
+                raise RuntimeError("429 Too Many Requests")
+            if cfg["queries"] == ["tpm"]:              # some queries were rate-limited
+                return FetchResult([], False, [], partial_failure=True)
+            return FetchResult([], False, [])          # "gone" dropped off page 1
+        async def fetch_details(self, job, client):
+            calls.append(job.external_id)
+            return {"closed": True}
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: Adapter())
+    resume = tmp_path / "resume.md"
+    resume.write_text("resume")
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(resume_path=str(resume)), AsyncMock())
+    with patch("core.jobs.matcher.score_pending", AsyncMock(return_value={"scored": 0, "failed": 0})):
+        with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "overflow": 0})):
+            await service.run("manual")
+
+    assert calls == ["gone"]               # one fetch, none for the 429 / partial companies
+    by_ext = {j["external_id"]: j for j in await store.list_jobs(include_closed=True)}
+    assert by_ext["gone"]["misses"] == 1 and by_ext["gone"]["closed_at"] is None
+    assert by_ext["b1"]["misses"] == 0 and by_ext["p1"]["misses"] == 0
+
+
+@pytest.mark.asyncio
+async def test_enrich_valid_record_marks_job_alive(store, monkeypatch):
+    cid = await store.upsert_company("G", "google", {"queries": ["swe"]})
+    await store.sync_jobs(cid, FetchResult([make_job(cid, "j", description="short")], False, []))
+    await store._db.execute("UPDATE jobs SET last_seen_at='2020-01-01'")
+    await store._db.commit()
+
+    class Adapter:
+        async def fetch_details(self, job, client):
+            return {"title": "Live", "location": "MTV", "description": "d" * 300}
+
+    monkeypatch.setattr("core.jobs.service.get_adapter", lambda _: Adapter())
+    service = JobMonitorService(store, lambda: make_cfg_with_jobs(), AsyncMock())
+    fetched = await service._enrich_descriptions(
+        AsyncMock(), [{"id": cid, "adapter": "google"}], {"warnings": []})
+    job = (await store.list_jobs())[0]
+    assert fetched == {job["id"]}
+    assert job["last_seen_at"] > "2026-01-01"
+
+
+class _QueryClient:
+    def __init__(self, html_text, failing):
+        self._html = html_text
+        self._failing = failing
+        self.requested = []
+
+    async def get(self, url, **kw):
+        self.requested.append(url)
+        if any(f"q={q}" in url for q in self._failing):
+            raise RuntimeError("429 Too Many Requests")
+        return FakeResponse(self._html)
+
+
+@pytest.mark.asyncio
+async def test_google_adapter_keeps_results_when_one_query_fails():
+    html_text = (FIXTURES / "google.html").read_text()
+    ad = get_adapter("google")
+    res = await ad.fetch({"queries": ["a", "b"]}, _QueryClient(html_text, ["a"]))
+    assert len(res.jobs) >= 3 and res.complete is False and res.partial_failure is True
+    assert any("'a'" in w and "429" in w for w in res.warnings)
+    ok = await ad.fetch({"queries": ["a", "b"]}, _QueryClient(html_text, []))
+    assert ok.partial_failure is False
+    with pytest.raises(RuntimeError, match="429"):
+        await ad.fetch({"queries": ["a", "b"]}, _QueryClient(html_text, ["a", "b"]))
+
+
+def test_google_config_rejects_string_queries():
+    ad = get_adapter("google")
+    with pytest.raises(ValueError):
+        ad.config_schema({"queries": "swe"})   # would iterate as s, w, e
+    with pytest.raises(ValueError):
+        ad.config_schema({"queries": ["ok", 3]})
+    assert ad.config_schema({"queries": [" swe "]}) == {"queries": ["swe"]}

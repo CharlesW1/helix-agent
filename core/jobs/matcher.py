@@ -95,6 +95,12 @@ class OllamaContextError(RuntimeError):
     """The configured model context cannot safely contain a scoring request."""
 
 
+def _is_per_job_failure(exc: BaseException) -> bool:
+    """True when an error belongs to one job (bad reply, job too large), so
+    the job should burn an attempt; anything else is a scorer outage."""
+    return isinstance(exc, (cli_backend.InvalidScorerOutput, OllamaContextError))
+
+
 def build_user_message(resume_text: str, jobs: list[dict], preferences_text: str = "") -> str:
     parts = [f"RESUME:\n{resume_text}"]
     if preferences_text:
@@ -519,8 +525,16 @@ async def score_pending(store, cfg, resume_text: str, preferences_text: str, com
             return_exceptions=True,
         )
         
-        hard_failures = [res for res in results if isinstance(res, Exception)]
-        
+        # Per-job failures (invalid reply, oversized job) count an attempt so
+        # a poison job retires after 3 runs instead of blocking older jobs.
+        # Any other exception is an outage: stop without burning attempts.
+        hard_failures = [res for res in results
+                         if isinstance(res, Exception) and not _is_per_job_failure(res)]
+        for j, res in zip(wave, results):
+            if isinstance(res, Exception) and _is_per_job_failure(res):
+                await store.record_score_failure(j["id"], str(res))
+                failed += 1
+
         if hard_failures:
             for j, res in zip(wave, results):
                 if isinstance(res, list):
@@ -534,6 +548,8 @@ async def score_pending(store, cfg, resume_text: str, preferences_text: str, com
             return {"scored": scored, "failed": failed, "errors": [str(hard_failures[0])]}
             
         for j, res in zip(wave, results):
+            if isinstance(res, Exception):
+                continue  # per-job failure, already recorded above
             item = None
             if isinstance(res, list):
                 item = next((i for i in res if i.get("job_id") == j["id"]), None)
@@ -544,7 +560,11 @@ async def score_pending(store, cfg, resume_text: str, preferences_text: str, com
                     if isinstance(retry_res, list):
                         item = next((i for i in retry_res if i.get("job_id") == j["id"]), None)
                 except Exception as e:
-                    return {"scored": scored, "failed": failed, "errors": [str(e)]}
+                    if not _is_per_job_failure(e):
+                        return {"scored": scored, "failed": failed, "errors": [str(e)]}
+                    await store.record_score_failure(j["id"], str(e))
+                    failed += 1
+                    continue
             
             if item is None:
                 await store.record_score_failure(j["id"], "unparseable scorer output")

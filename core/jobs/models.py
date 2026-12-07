@@ -20,3 +20,6 @@ class FetchResult:
     jobs: list[Job]
     complete: bool     # True only if the adapter saw the whole board
     warnings: list[str] = field(default_factory=list)
+    # Some requests failed (e.g. one rate-limited query): unlisted jobs may
+    # just be missing from the failed part, so skip liveness checks this run.
+    partial_failure: bool = False
