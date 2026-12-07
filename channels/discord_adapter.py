@@ -70,9 +70,12 @@ class DiscordAdapter(ChannelAdapter):
 
     def _debounce_key(self, message: Message, sender_id: str, is_dm: bool) -> str:
         """Scope debounce by chat context so different conversations do not collide."""
+        return self._chat_debounce_key(getattr(message.channel, "id", "unknown"), sender_id, is_dm)
+
+    @staticmethod
+    def _chat_debounce_key(channel_id, sender_id: str, is_dm: bool) -> str:
         if is_dm:
             return f"discord:dm:{sender_id}:{sender_id}"
-        channel_id = getattr(message.channel, "id", "unknown")
         return f"discord:guild:{channel_id}:{sender_id}"
 
     async def start(self) -> None:
@@ -146,7 +149,8 @@ class DiscordAdapter(ChannelAdapter):
         if not is_dm:
             channel_id = str(message.channel.id)
             guild_channels = cfg.discord.guild_channels
-            mentioned = self._client.user.mentioned_in(message)
+            # Explicit mention only — mentioned_in() is also true for @everyone/@here
+            mentioned = self._client.user in message.mentions
 
             if guild_channels and channel_id not in guild_channels:
                 return
@@ -158,6 +162,15 @@ class DiscordAdapter(ChannelAdapter):
                 content = content.replace(f"<@{self._client.user.id}>", "").strip()
                 content = content.replace(f"<@!{self._client.user.id}>", "").strip()
 
+        if not content and not message.attachments:
+            return
+
+        # Auth check — before any reply, so unauthorized users get none
+        deny_reason = self.auth.check_discord(sender_id)
+        if deny_reason:
+            logger.warning(f"Discord auth denied {sender_id}: {deny_reason}")
+            return
+
         # Handle file attachments
         attachment_info = None
         if message.attachments:
@@ -168,20 +181,13 @@ class DiscordAdapter(ChannelAdapter):
                 return
             attachment_info = {"filename": att.filename, "attachment": att}
 
-        if not content and not attachment_info:
-            return
-
-        # Auth check
-        deny_reason = self.auth.check_discord(sender_id)
-        if deny_reason:
-            logger.warning(f"Discord auth denied {sender_id}: {deny_reason}")
-            return
-
         # Audit log
         if self.audit_logger:
             self.audit_logger.log("message_received", channel="discord", sender_id=sender_id, sender_name=sender_name, content_preview=content[:200])
 
-        # Debounce (collect messages within 1.5s window)
+        # Debounce: a newer message from the same sender in the same chat
+        # within the window supersedes the pending (or in-flight) one, which
+        # is cancelled and dropped — earlier messages are not combined.
         debounce_key = self._debounce_key(message, sender_id, is_dm)
         if debounce_key in self._debounce_tasks:
             self._debounce_tasks[debounce_key].cancel()
@@ -191,7 +197,10 @@ class DiscordAdapter(ChannelAdapter):
                 await asyncio.sleep(DEBOUNCE_SECONDS)
                 await self._process_message(message, content, sender_id, sender_name, is_dm, attachment_info)
             finally:
-                self._debounce_tasks.pop(debounce_key, None)
+                # Only remove our own entry — a cancelled task must not pop
+                # the newer task that replaced it.
+                if self._debounce_tasks.get(debounce_key) is asyncio.current_task():
+                    self._debounce_tasks.pop(debounce_key, None)
 
         task = asyncio.create_task(_process())
         self._debounce_tasks[debounce_key] = task
@@ -447,6 +456,15 @@ class DiscordAdapter(ChannelAdapter):
             await interaction.response.send_message("You're not authorized to use this bot.", ephemeral=True)
             return
 
+        # Native /stop does not pass through the text-message debounce, so
+        # cancel this sender's pending/in-flight turn in this chat explicitly.
+        if command_str.split(None, 1)[0].lower() == "/stop":
+            pending = self._debounce_tasks.get(
+                self._chat_debounce_key(interaction.channel_id, sender_id, is_dm)
+            )
+            if pending and not pending.done():
+                pending.cancel()
+
         channel = "discord_dm" if is_dm else "discord_guild"
         peer, is_shared = _derive_routing(is_dm, sender_id, str(interaction.channel_id))
         allow_bash = is_owner_sender(channel, sender_id)
@@ -469,9 +487,13 @@ class DiscordAdapter(ChannelAdapter):
         private_skill = command_str.split(None, 1)[0].lower() in {"/skill", "/skills"}
         await interaction.response.defer(thinking=True, ephemeral=private_skill)
 
+        replied = False
+
         async def send_fn(text: str) -> None:
+            nonlocal replied
             for part in self._split_message(text):
                 await interaction.followup.send(part, suppress_embeds=True, ephemeral=private_skill)
+                replied = True
             if self.audit_logger:
                 self.audit_logger.log(
                     "message_sent", channel="discord", sender_id=sender_id, content_preview=text[:200]
@@ -505,6 +527,9 @@ class DiscordAdapter(ChannelAdapter):
                 full = "".join(response_parts)
                 if full.strip() and full.strip() != "NO_REPLY":
                     await send_fn(full)
+            if not replied:
+                # A deferred interaction stays on "thinking..." until a followup arrives.
+                await interaction.followup.send("(no reply)", ephemeral=True)
         except Exception as e:
             logger.error(f"Native slash command error ({command_str!r}): {e}", exc_info=True)
             try:

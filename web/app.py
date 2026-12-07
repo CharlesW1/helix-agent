@@ -60,18 +60,32 @@ _LOGIN_FAILURES: dict[str, collections.deque] = collections.defaultdict(
 _LOGIN_MAX_FAILURES = 5          # attempts
 _LOGIN_WINDOW_SECONDS = 60       # rolling window
 _LOGIN_LOCKOUT_SECONDS = 300     # 5-minute lockout after max failures
+# Maps client IP -> time.time() until which logins are refused.
+_LOGIN_LOCKED_UNTIL: dict[str, float] = {}
 
 def _check_login_rate(ip: str) -> bool:
     """Return True if the IP is allowed to attempt login, False if locked out."""
+    now = time.time()
+    locked_until = _LOGIN_LOCKED_UNTIL.get(ip)
+    if locked_until is not None:
+        if now < locked_until:
+            return False
+        # Lockout expired: start over with a clean slate
+        del _LOGIN_LOCKED_UNTIL[ip]
+        _LOGIN_FAILURES[ip].clear()
+    return True
+
+def _record_login_failure(ip: str) -> None:
+    """Record a failed attempt; max failures within the window locks the IP out."""
     now = time.time()
     dq = _LOGIN_FAILURES[ip]
     # Purge entries outside the window
     while dq and now - dq[0] > _LOGIN_WINDOW_SECONDS:
         dq.popleft()
-    return len(dq) < _LOGIN_MAX_FAILURES
-
-def _record_login_failure(ip: str) -> None:
-    _LOGIN_FAILURES[ip].append(time.time())
+    dq.append(now)
+    if len(dq) >= _LOGIN_MAX_FAILURES:
+        _LOGIN_LOCKED_UNTIL[ip] = now + _LOGIN_LOCKOUT_SECONDS
+        dq.clear()
 
 # ─── WebSocket per-connection rate limiting ────────────────────────────────────
 _WS_RATE_PER_MINUTE = 30        # max messages per rolling minute per connection
@@ -272,7 +286,6 @@ async def get_today_memory():
     cfg = get_config()
     tz = zoneinfo.ZoneInfo(cfg.timezone)
     today = datetime.now(tz).strftime("%Y-%m-%d")
-    cfg = get_config()
     path = Path(cfg.workspace_path) / "memory" / f"{today}.md"
     if not path.exists():
         return {"date": today, "content": "", "exists": False}
@@ -1117,6 +1130,11 @@ async def files_create(body: dict):
     content = body.get("content", "")
     if not path:
         raise HTTPException(400, "path is required")
+    if len(content.encode("utf-8")) > _FILE_MAX_BYTES:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            f"Content too large (max {_FILE_MAX_BYTES // 1024} KB)",
+        )
     cfg = get_config()
     resolved = _resolve_workspace_path(cfg, path)
     if resolved.exists():

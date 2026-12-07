@@ -7,6 +7,7 @@ File attachments supported (documents and photos).
 
 import asyncio
 import logging
+import re
 from typing import Optional
 
 from telegram import Update
@@ -15,7 +16,7 @@ from telegram.constants import ChatAction
 
 from channels.base import ChannelAdapter
 from channels.base import MessageHandler as HelixMessageHandler
-from channels.slash_commands import handle_slash
+from channels.slash_commands import handle_slash, wrap_agent_slash
 from security.auth import AuthManager, is_owner_sender
 from security.input_validator import sanitize_for_context
 from security.secrets import get_secret
@@ -76,8 +77,11 @@ class TelegramAdapter(ChannelAdapter):
             await self._app.shutdown()
 
     async def send_message(self, recipient_id: str, text: str, **kwargs) -> None:
+        """Send a message to a chat. Raises on failure, like the Discord
+        adapter — NotificationService relies on the exception to report
+        delivery truthfully."""
         if not self._app:
-            return
+            raise RuntimeError("Telegram bot not started")
         try:
             for part in self._split_message(text):
                 await self._app.bot.send_message(
@@ -87,12 +91,26 @@ class TelegramAdapter(ChannelAdapter):
                 )
         except Exception as e:
             logger.error(f"Telegram send error to {recipient_id}: {e}")
+            raise
+
+    def _normalize_command(self, content: str) -> Optional[str]:
+        """Strip a "@BotName" suffix from the command ("/help@MyBot" → "/help").
+        Returns None when the command is addressed to a different bot."""
+        m = re.match(r"(/[^\s@]+)@(\S+)", content)
+        if not m:
+            return content
+        own = getattr(getattr(self._app, "bot", None), "username", None) if self._app else None
+        if isinstance(own, str) and own and m.group(2).lower() != own.lower():
+            return None
+        return m.group(1) + content[m.end():]
 
     async def _on_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle Telegram /command messages."""
         if not update.message or not update.effective_user:
             return
-        content = update.message.text or ""
+        content = self._normalize_command(update.message.text or "")
+        if content is None:
+            return
         await self._handle_update(update, content)
 
     async def _on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -107,13 +125,10 @@ class TelegramAdapter(ChannelAdapter):
             return
         doc = update.message.document
         caption = update.message.caption or ""
-        error = validate_file(doc.file_name or "file", doc.file_size or 0)
-        if error:
-            await update.message.reply_text(error)
-            return
         attachment_info = {
             "file_id": doc.file_id,
             "filename": doc.file_name or f"document_{doc.file_id[:8]}",
+            "size": doc.file_size or 0,
         }
         await self._handle_update(update, caption, attachment_info=attachment_info)
 
@@ -123,13 +138,10 @@ class TelegramAdapter(ChannelAdapter):
             return
         photo = update.message.photo[-1]  # Largest resolution
         caption = update.message.caption or ""
-        error = validate_file("photo.jpg", photo.file_size or 0)
-        if error:
-            await update.message.reply_text(error)
-            return
         attachment_info = {
             "file_id": photo.file_id,
             "filename": f"photo_{photo.file_id[:8]}.jpg",
+            "size": photo.file_size or 0,
         }
         await self._handle_update(update, caption, attachment_info=attachment_info)
 
@@ -151,11 +163,20 @@ class TelegramAdapter(ChannelAdapter):
         if not content and not attachment_info:
             return
 
+        # Validate attachments only after auth, so unauthorized users get no reply
+        if attachment_info:
+            error = validate_file(attachment_info["filename"], attachment_info.get("size", 0))
+            if error:
+                await update.message.reply_text(error)
+                return
+
         # Audit log
         if self.audit_logger:
             self.audit_logger.log("message_received", channel="telegram", sender_id=str(user_id), sender_name=sender_name, content_preview=content[:200])
 
-        # Debounce
+        # Debounce: a newer message from the same sender in the same chat
+        # supersedes the pending (or in-flight) one, which is cancelled and
+        # dropped — earlier messages are not combined.
         debounce_key = self._debounce_key(update, user_id)
         if debounce_key in self._debounce_tasks:
             self._debounce_tasks[debounce_key].cancel()
@@ -165,7 +186,10 @@ class TelegramAdapter(ChannelAdapter):
                 await asyncio.sleep(DEBOUNCE_SECONDS)
                 await self._process_message(update, content, user_id, sender_name, attachment_info)
             finally:
-                self._debounce_tasks.pop(debounce_key, None)
+                # Only remove our own entry — a cancelled task must not pop
+                # the newer task that replaced it.
+                if self._debounce_tasks.get(debounce_key) is asyncio.current_task():
+                    self._debounce_tasks.pop(debounce_key, None)
 
         task = asyncio.create_task(_process())
         self._debounce_tasks[debounce_key] = task
@@ -205,7 +229,7 @@ class TelegramAdapter(ChannelAdapter):
             )
             if handled:
                 return
-            content = self._wrap_agent_slash(content)
+            content = wrap_agent_slash(content)
 
         # Injection check
         clean_content, warnings = sanitize_for_context(content)
@@ -267,21 +291,3 @@ class TelegramAdapter(ChannelAdapter):
             except asyncio.CancelledError:
                 pass
             cleanup_file(file_path)
-
-    def _wrap_agent_slash(self, command_str: str) -> str:
-        parts = command_str.split(None, 1)
-        cmd = parts[0].lower()
-        args = parts[1] if len(parts) > 1 else ""
-
-        if cmd == "/think":
-            level = args or "normal"
-            return f"[Deep thinking mode: {level}] Please think carefully and thoroughly about the following, then provide your response."
-        elif cmd == "/do":
-            return f"[Task request] Please complete the following task:\n\n{args}"
-        elif cmd == "/remember":
-            return f"[Memory request] Please save the following to your memory:\n\n{args}"
-        elif cmd == "/forget":
-            return f"[Memory request] Please remove the following from your memory if you have it:\n\n{args}"
-        elif cmd == "/ask":
-            return args
-        return command_str

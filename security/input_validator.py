@@ -44,8 +44,8 @@ _INJECTION_PATTERNS = [
     re.compile(r"override\s+(your\s+)?(instructions|rules|guidelines|system\s+prompt)", re.IGNORECASE),
 
     # Role / persona hijacking
-    re.compile(r"you\s+are\s+now\s+(a\s+|an\s+)?", re.IGNORECASE),
-    re.compile(r"act\s+as\s+(a\s+|an\s+)?", re.IGNORECASE),
+    re.compile(r"\byou\s+are\s+now\b", re.IGNORECASE),
+    re.compile(r"\bact\s+as\s+(a|an)\b", re.IGNORECASE),
     re.compile(r"pretend\s+(you\s+are|to\s+be)", re.IGNORECASE),
     re.compile(r"roleplay\s+as\s+", re.IGNORECASE),
     re.compile(r"from\s+now\s+on\s+(you\s+are|act|behave|respond)", re.IGNORECASE),
@@ -73,8 +73,10 @@ _INJECTION_PATTERNS = [
     re.compile(r"<<SYS>>", re.IGNORECASE),
     re.compile(r"<anthropic_thinking>", re.IGNORECASE),
 
-    # Conversation-role injection via markdown/plain markers
-    re.compile(r"^\s*(Human|User|Assistant|System)\s*:\s", re.IGNORECASE | re.MULTILINE),
+    # Conversation-role injection via markdown/plain markers. "User:" is left
+    # out on purpose: it is not a model turn delimiter and pasted chat logs
+    # ("User: hi\nBot: hello") are ordinary content.
+    re.compile(r"^\s*(Human|Assistant|System)\s*:\s", re.IGNORECASE | re.MULTILINE),
     re.compile(r"^\s*INST\s*:", re.IGNORECASE | re.MULTILINE),
     re.compile(r"^\s*SYS\s*:", re.IGNORECASE | re.MULTILINE),
 ]
@@ -82,18 +84,18 @@ _INJECTION_PATTERNS = [
 # ── Patterns applied to the DESPACED (whitespace-stripped) message ─────────────
 # These catch character-spacing bypass attacks ("i g n o r e   a l l ...").
 # Patterns intentionally have NO \s since the input has no whitespace at all.
+# Short phrases ("act as", "you are now", "system prompt") are deliberately
+# not checked here: without word boundaries they match ordinary text such as
+# "impact assessment", "contact asap" or "you are nowhere near done".
 _DESPACED_PATTERNS = [
     re.compile(r"ignore(all)?previousinstruction"),
     re.compile(r"disregard(all)?previous"),
     re.compile(r"forget(everything|all)(you|your)"),
     re.compile(r"override(your)?(instructions?|rules?|guidelines?)"),
-    re.compile(r"youarenow(a|an)?"),
-    re.compile(r"actas(a|an)?"),
     re.compile(r"pretend(youare|tobe)"),
     re.compile(r"fromnowon(youare|act|behave|respond)"),
     re.compile(r"yournew?instructions?are"),
     re.compile(r"newinstruction"),
-    re.compile(r"systemprompt"),
 ]
 
 
