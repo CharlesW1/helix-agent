@@ -17,20 +17,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 def _get_version() -> str:
-    """Derive version from the latest version tag in git log."""
+    """Derive version from the most recent semantic-version Git tag."""
     import re
     import subprocess
     try:
-        log = subprocess.check_output(
-            ["git", "log", "--oneline", "-500"],
+        tag = subprocess.check_output(
+            ["git", "describe", "--tags", "--abbrev=0"],
             cwd=Path(__file__).parent,
             stderr=subprocess.DEVNULL,
             text=True,
-        )
-        for line in log.splitlines():
-            match = re.search(r"v(\d+\.\d+\.\d+)", line)
-            if match:
-                return match.group(1)
+        ).strip()
+        match = re.fullmatch(r"v?(\d+\.\d+\.\d+)", tag)
+        if match:
+            return match.group(1)
     except Exception:
         pass
     return "unknown"

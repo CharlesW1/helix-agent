@@ -41,6 +41,7 @@ factual. See `docs/superpowers/runbooks/onboard-company.md` for onboarding.
 - **Discord + Telegram Integration** — optional always-on messaging so you can talk to your agent from your phone (Discord supports both native `/slash` commands with autocomplete and plain-text `/command` messages)
 - **Memory system** — daily logs + long-term memory files your agent reads and writes automatically
 - **Custom slash commands** — drop a `.md` file in the commands folder, it becomes a `/command`
+- **Skill factory** — create reusable `skills/<id>/SKILL.md` workflows from the UI, by hand, or through chat commands
 - **Scheduled tasks** — cron jobs that run your agent on a schedule (heartbeat checks, automated workflows)
 - **Encrypted secrets** — bot tokens and passwords stored with Fernet encryption, machine-bound keys
 
@@ -194,6 +195,7 @@ Your agent's workspace (`~/.helix/workspace/`) contains the files that define wh
 | `memory/` | Daily logs (`YYYY-MM-DD.md`) |
 | `commands/` | Custom slash commands (`.md` files) |
 | `personas/` | Character sheets — the main persona + `/ask-<name>` guests, each with a Daily Accents pool |
+| `skills/` | Reusable workflow skills (`skills/<id>/SKILL.md`) |
 
 Edit these files anytime. The more accurate they are, the better your agent performs. Your agent can also edit them — that's how it learns and remembers.
 
@@ -220,6 +222,9 @@ Available in Discord, Telegram, and the web chat:
 | `/ask <question>` | Ask a question in a separate quick-answer session |
 | `/ask-usagi <q>` / `/ask-chiikawa <q>` | Ask a novelty guest persona (own session, discovered from `personas/`) |
 | `/ask-reset` | Reset an ask session (native Discord command; text: `/ask... reset`) |
+| `/skills` | List installed skills |
+| `/skill <name>` | Preview a skill |
+| `/skill new <name>` | Scaffold a new skill in the workspace |
 
 ### Switching Models Mid-Conversation
 
@@ -246,6 +251,12 @@ Or manually edit `~/.claude/settings.json`.
 - **Rate limiting** is built in (20/min, 200/hr per user)
 - **Prompt injection detection** flags suspicious patterns in messages
 - If you expose the web UI externally, use an HTTPS reverse proxy. **Do so at your own risk — Helix is designed for personal local use and external exposure is not officially supported.**
+
+## Privacy Notes
+
+- `MEMORY.md` is user-controlled long-term memory. Helix may load it globally so your agent can keep context across sessions and channels.
+- If you use Helix in shared or group chats, be aware that context from `MEMORY.md` may influence those conversations too.
+- If you want stricter separation, keep sensitive material out of `MEMORY.md` or explicitly instruct your agent how to handle shared-context conversations.
 
 ## Known Limitations
 

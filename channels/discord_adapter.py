@@ -68,6 +68,13 @@ class DiscordAdapter(ChannelAdapter):
         self._tree: Optional[app_commands.CommandTree] = None
         self._debounce_tasks: dict[str, asyncio.Task] = {}
 
+    def _debounce_key(self, message: Message, sender_id: str, is_dm: bool) -> str:
+        """Scope debounce by chat context so different conversations do not collide."""
+        if is_dm:
+            return f"discord:dm:{sender_id}:{sender_id}"
+        channel_id = getattr(message.channel, "id", "unknown")
+        return f"discord:guild:{channel_id}:{sender_id}"
+
     async def start(self) -> None:
         token = get_secret("DISCORD_TOKEN")
         if not token:
@@ -175,7 +182,7 @@ class DiscordAdapter(ChannelAdapter):
             self.audit_logger.log("message_received", channel="discord", sender_id=sender_id, sender_name=sender_name, content_preview=content[:200])
 
         # Debounce (collect messages within 1.5s window)
-        debounce_key = f"discord:{sender_id}"
+        debounce_key = self._debounce_key(message, sender_id, is_dm)
         if debounce_key in self._debounce_tasks:
             self._debounce_tasks[debounce_key].cancel()
 
@@ -658,6 +665,17 @@ class DiscordAdapter(ChannelAdapter):
             await _simple(interaction, f"/tasks cancel {task_id}")
 
         tree.add_command(tasks_group)
+
+        @tree.command(name="skills", description="List workspace skills (owner only)")
+        @_everywhere
+        async def _cmd_skills(interaction: discord.Interaction):
+            await _simple(interaction, "/skills")
+
+        @tree.command(name="skill", description="Preview or create a workspace skill (owner only)")
+        @_everywhere
+        @app_commands.describe(request="Skill ID to preview, or new <name> to create")
+        async def _cmd_skill(interaction: discord.Interaction, request: str):
+            await _simple(interaction, f"/skill {request}")
 
         @tree.command(name="jobs", description="Job monitor summary and management")
         @_everywhere

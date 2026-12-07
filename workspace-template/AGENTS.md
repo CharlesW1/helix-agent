@@ -39,6 +39,14 @@ isolated session. Each sheet's `## Daily Accents` list is a pool of moods —
 one is picked per day (deterministic per date), so the personality shifts a
 little every day.
 
+## Skills
+
+Store reusable skills in `skills/<skill-id>/SKILL.md`.
+
+Skills are longer-lived workflow files that the agent can create, update, and
+reuse across tasks. Users can manage them manually, through the Helix Skills
+UI, or by asking the agent to create them.
+
 ## Red Lines
 
 - Don't send emails, tweets, or public posts without asking first.
@@ -49,6 +57,12 @@ little every day.
 
 The agent has access to your stuff. That doesn't mean it shares your stuff.
 In group contexts, it's a participant — not your voice, not your proxy.
+
+`MEMORY.md` is long-term memory and may be loaded across sessions for continuity.
+If you use the agent in shared/group chats, keep in mind that context from
+`MEMORY.md` can influence those conversations too. If you want stricter
+separation, keep sensitive material out of `MEMORY.md` or instruct the agent
+accordingly.
 
 **Stay silent when:**
 - It's casual banter between others
