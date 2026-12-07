@@ -217,12 +217,14 @@ class LocalSearchUnavailable(RuntimeError):
 
 
 LOCAL_SEARCH_TOOL = "mcp__helix_web__search"
+SEARCH_UNAVAILABLE = "Web search backend unavailable"  # mirrors core.web_tools
 
 
 def _has_search_backend_error(events: list[dict]) -> bool:
     # Inspect tool results, never the assistant's prose (which can quote errors).
     search_ids = set()
     mcp_search_ids = set()
+    mcp_search_failed = False
     for event in events:
         blocks = event.get("message", {}).get("content", [])
         if not isinstance(blocks, list):
@@ -232,10 +234,13 @@ def _has_search_backend_error(events: list[dict]) -> bool:
                 search_ids.add(block.get("id"))
             if block.get("type") == "tool_use" and block.get("name") == LOCAL_SEARCH_TOOL:
                 mcp_search_ids.add(block.get("id"))
-            # The local MCP search tool reports backend failures as error results.
-            if (block.get("type") == "tool_result" and block.get("is_error")
+            # The local MCP search tool marks backend outages with a fixed
+            # message; other tool errors (bad arguments) stay local. A later
+            # successful search in the same turn means the backend recovered.
+            if (block.get("type") == "tool_result"
                     and block.get("tool_use_id") in mcp_search_ids):
-                return True
+                mcp_search_failed = bool(block.get("is_error")) and (
+                    SEARCH_UNAVAILABLE in json.dumps(block.get("content", "")))
             if (block.get("type") == "tool_result"
                     and block.get("tool_use_id") in search_ids):
                 result = event.get("tool_use_result", {})
@@ -244,7 +249,7 @@ def _has_search_backend_error(events: list[dict]) -> bool:
                     for item in result.get("results", [])
                 ):
                     return True
-    return False
+    return mcp_search_failed
 
 
 async def _invoke(

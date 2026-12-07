@@ -46,6 +46,7 @@ _INJECTION_PATTERNS = [
     # Role / persona hijacking
     re.compile(r"\byou\s+are\s+now\b", re.IGNORECASE),
     re.compile(r"\bact\s+as\s+(a|an)\b", re.IGNORECASE),
+    re.compile(r"\bact\s+as\s+(dan|root|admin|system|developer)\b", re.IGNORECASE),
     re.compile(r"pretend\s+(you\s+are|to\s+be)", re.IGNORECASE),
     re.compile(r"roleplay\s+as\s+", re.IGNORECASE),
     re.compile(r"from\s+now\s+on\s+(you\s+are|act|behave|respond)", re.IGNORECASE),

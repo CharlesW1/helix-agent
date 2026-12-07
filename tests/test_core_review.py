@@ -302,16 +302,56 @@ async def test_timeout_does_not_hang_on_grandchild_holding_pipe(monkeypatch):
 
 # ─── 6. local MCP search errors ────────────────────────────────────────────
 
-def mcp_search_events(*, is_error=True, tool=backend.LOCAL_SEARCH_TOOL):
+OUTAGE = "Error executing tool search: Web search backend unavailable: ratelimit"
+
+
+def _search_call(call_id, tool, is_error, content):
     return [
         {"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "name": tool, "id": "toolu_1"}]}},
+            {"type": "tool_use", "name": tool, "id": call_id}]}},
         {"type": "user", "message": {"content": [
-            {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": is_error,
-             "content": "Error executing tool search: ratelimit" if is_error else "{}"}]}},
+            {"type": "tool_result", "tool_use_id": call_id, "is_error": is_error,
+             "content": content}]}},
+    ]
+
+
+def mcp_search_events(*, is_error=True, tool=backend.LOCAL_SEARCH_TOOL, content=None):
+    return _search_call("toolu_1", tool, is_error,
+                        content if content is not None else (OUTAGE if is_error else "{}")) + [
         {"type": "result", "is_error": False, "result": "Search finished",
          "session_id": "session", "modelUsage": {}},
     ]
+
+
+def test_mcp_search_non_outage_errors_stay_local():
+    validation = "Error executing tool search: max_results: Input should be <= 10"
+    assert not backend._has_search_backend_error(mcp_search_events(content=validation))
+    recovered = (_search_call("toolu_1", backend.LOCAL_SEARCH_TOOL, True, OUTAGE)
+                 + _search_call("toolu_2", backend.LOCAL_SEARCH_TOOL, False, "{}"))
+    assert not backend._has_search_backend_error(recovered)
+    # Text-block content (list form) is matched too.
+    listed = [{"type": "text", "text": OUTAGE}]
+    assert backend._has_search_backend_error(mcp_search_events(content=listed))
+
+
+def test_web_tools_no_results_is_empty_and_outage_is_marked(monkeypatch):
+    from ddgs.exceptions import DDGSException
+    from core import web_tools
+    assert web_tools.SEARCH_UNAVAILABLE == backend.SEARCH_UNAVAILABLE
+
+    class Fake:
+        def __init__(self, exc):
+            self.exc = exc
+        def __call__(self, timeout):
+            return self
+        def text(self, query, max_results):
+            raise self.exc
+
+    monkeypatch.setattr(web_tools, "DDGS", Fake(DDGSException("No results found.")))
+    assert web_tools.search("obscure", 3) == {"query": "obscure", "sources": []}
+    monkeypatch.setattr(web_tools, "DDGS", Fake(DDGSException("https://x 429 Ratelimit")))
+    with pytest.raises(RuntimeError, match=backend.SEARCH_UNAVAILABLE):
+        web_tools.search("query", 3)
 
 
 def test_mcp_search_error_detection():

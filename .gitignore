@@ -11,3 +11,6 @@ venv/
 .DS_Store
 .agent-work/
 .pytest_cache/
+
+# Claude Code agent worktrees
+.claude/worktrees/

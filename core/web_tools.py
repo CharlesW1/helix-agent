@@ -4,11 +4,16 @@ from typing import Annotated
 from urllib.parse import urlsplit
 
 from ddgs import DDGS
+from ddgs.exceptions import DDGSException
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 
 server = FastMCP("helix_web")
+
+# cli_backend matches this marker to tell a backend outage (resume on cloud)
+# from ordinary tool errors such as bad arguments.
+SEARCH_UNAVAILABLE = "Web search backend unavailable"
 
 
 @server.tool()
@@ -23,7 +28,12 @@ def search(
     query = query.strip()
     if not query:
         raise ValueError("Search query must not be blank")
-    results = DDGS(timeout=15).text(query, max_results=max_results)
+    try:
+        results = DDGS(timeout=15).text(query, max_results=max_results)
+    except DDGSException as exc:
+        if str(exc) == "No results found.":
+            return {"query": query, "sources": []}
+        raise RuntimeError(f"{SEARCH_UNAVAILABLE}: {exc}") from exc
     sources = []
     for result in results[:max_results]:
         url = result.get("href", "")
