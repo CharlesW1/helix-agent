@@ -1268,7 +1268,7 @@
                     <pre class="text-xs text-slate-400 whitespace-pre-wrap max-h-80 overflow-y-auto bg-black/20 p-3 rounded-lg font-sans" x-text="job.description"></pre>
                   </div>
                   <div class="pt-2">
-                    <a class="text-sm text-violet-400 hover:text-violet-300 hover:underline" :href="job.url" target="_blank" rel="noopener">Open Job Posting ↗</a>
+                    <a class="text-sm text-violet-400 hover:text-violet-300 hover:underline" :href="safeUrl(job.url)" target="_blank" rel="noopener">Open Job Posting ↗</a>
                   </div>
                 </div>
               </div>
@@ -2171,6 +2171,12 @@ function helixApp() {
       finally { this.skillsLoading = false; }
     },
 
+    // Only http(s) links may be rendered — job URLs come from scraped data.
+    safeUrl(url) {
+      const value = String(url || '').trim();
+      return /^https?:\/\//i.test(value) ? value : null;
+    },
+
     skillApiError(data, fallback) {
       if (Array.isArray(data.detail)) return data.detail.map(e => `${(e.loc || []).join(".")}: ${e.msg}`).join("; ");
       return data.detail || fallback;
@@ -2264,41 +2270,59 @@ function helixApp() {
         this.ws.onopen = () => {
           this.ws.send(JSON.stringify({ token: this.token }));
         };
-        this.ws.onmessage = (e) => {
-          const data = JSON.parse(e.data);
-          if (data.type === 'history') {
-            // Replay transcript history — only populate if chat is currently empty
-            // to avoid duplicating messages if the user has already sent something.
-            if (this.chatMessages.length === 0 && data.messages && data.messages.length > 0) {
-              data.messages.forEach(msg => {
-                this.chatMessages.push({ id: ++this.msgCounter, role: msg.role, content: msg.content });
-              });
-              this.$nextTick(() => {
-                const el = document.getElementById('chat-messages');
-                if (el) el.scrollTop = el.scrollHeight;
-              });
-            }
-          } else if (data.status === 'connected') {
-            this.wsStatus = 'connected';
-          } else if (data.chunk) {
-            const last = this.chatMessages[this.chatMessages.length - 1];
-            if (last && last.role === 'assistant') {
-              last.content += data.chunk;
-            }
-          } else if (data.done) {
-            this.thinking = false;
-          } else if (data.error) {
-            this.wsStatus = 'auth error';
-          }
-        };
+        this.ws.onmessage = (e) => this.handleWsMessage(JSON.parse(e.data));
         this.ws.onclose = () => {
-          this.wsStatus = 'disconnected';
+          this.onWsClose();
           setTimeout(() => this.connectWS(), 5000);
         };
         this.ws.onerror = () => { this.wsStatus = 'error'; };
       } catch (e) {
         this.wsStatus = 'error: ' + e.message;
       }
+    },
+
+    handleWsMessage(data) {
+      if (data.type === 'history') {
+        // Replay transcript history — only populate if chat is currently empty
+        // to avoid duplicating messages if the user has already sent something.
+        if (this.chatMessages.length === 0 && data.messages && data.messages.length > 0) {
+          data.messages.forEach(msg => {
+            this.chatMessages.push({ id: ++this.msgCounter, role: msg.role, content: msg.content });
+          });
+          this.$nextTick(() => {
+            const el = document.getElementById('chat-messages');
+            if (el) el.scrollTop = el.scrollHeight;
+          });
+        }
+      } else if (data.status === 'connected') {
+        this.wsStatus = 'connected';
+      } else if (data.error) {
+        // Errors may arrive with or without `done` (rate limit, injection
+        // block, auth). Show them in the pending reply and end the turn.
+        const last = this.chatMessages[this.chatMessages.length - 1];
+        if (this.thinking && last && last.role === 'assistant') {
+          last.content = last.content ? `${last.content}\n\n${data.error}` : data.error;
+        } else {
+          this.wsStatus = data.error === 'Unauthorized' ? 'auth error' : `error: ${data.error}`;
+        }
+        this.thinking = false;
+      } else if (data.chunk) {
+        const last = this.chatMessages[this.chatMessages.length - 1];
+        if (last && last.role === 'assistant') {
+          last.content += data.chunk;
+        }
+      } else if (data.done) {
+        this.thinking = false;
+      }
+    },
+
+    onWsClose() {
+      this.wsStatus = 'disconnected';
+      if (this.thinking) {
+        const last = this.chatMessages[this.chatMessages.length - 1];
+        if (last && last.role === 'assistant' && !last.content) last.content = '[Connection lost]';
+      }
+      this.thinking = false;
     },
 
     async sendChat() {

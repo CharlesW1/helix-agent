@@ -46,3 +46,34 @@ test('validation errors are readable and both dashboards remain routable', () =>
   for (const page of ['jobs','skills','files']) ui.onPageChange(page);
   assert.deepEqual(called, ['loadJobs','loadJobsStatus','loadCompanies','loadJobsSettings','loadSkills','loadFileTree']);
 });
+const pendingTurn = ui => {
+  ui.thinking = true;
+  ui.chatMessages = [{id: 1, role: 'user', content: 'hi'}, {id: 2, role: 'assistant', content: ''}];
+};
+test('chat errors end the turn and show in the reply bubble, with or without done', () => {
+  for (const event of [{error: 'Rate limit exceeded'}, {error: 'Message blocked', done: true}]) {
+    const ui = app(); pendingTurn(ui); ui.wsStatus = 'connected';
+    ui.handleWsMessage(event);
+    assert.equal(ui.thinking, false);
+    assert.equal(ui.chatMessages[1].content, event.error);
+    assert.equal(ui.wsStatus, 'connected');
+  }
+  const ui = app();
+  ui.handleWsMessage({error: 'Unauthorized'});
+  assert.equal(ui.wsStatus, 'auth error');
+});
+test('a dropped chat socket does not leave the UI thinking forever', () => {
+  const ui = app(); pendingTurn(ui);
+  ui.onWsClose();
+  assert.equal(ui.thinking, false);
+  assert.equal(ui.wsStatus, 'disconnected');
+  assert.equal(ui.chatMessages[1].content, '[Connection lost]');
+});
+test('job links only allow http(s) URLs', () => {
+  const ui = app();
+  assert.equal(ui.safeUrl('https://example.com/job/1'), 'https://example.com/job/1');
+  assert.equal(ui.safeUrl('http://example.com'), 'http://example.com');
+  for (const bad of ['javascript:alert(1)', ' JavaScript:alert(1)', 'data:text/html,x', '', null, undefined]) {
+    assert.equal(ui.safeUrl(bad), null);
+  }
+});

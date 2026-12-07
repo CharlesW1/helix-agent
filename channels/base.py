@@ -36,15 +36,18 @@ class ChannelAdapter(ABC):
 
         parts = []
         while len(text) > limit:
-            # Find last paragraph break before limit
+            # Find last paragraph break before limit. A break at index 0 would
+            # produce an empty chunk, so treat it like no break at all.
             split_at = text.rfind("\n\n", 0, limit)
-            if split_at == -1:
+            if split_at <= 0:
                 # Fall back to last newline
                 split_at = text.rfind("\n", 0, limit)
-            if split_at == -1:
+            if split_at <= 0:
                 # Hard split
                 split_at = limit
-            parts.append(text[:split_at].strip())
+            chunk = text[:split_at].strip()
+            if chunk:
+                parts.append(chunk)
             text = text[split_at:].strip()
         if text:
             parts.append(text)

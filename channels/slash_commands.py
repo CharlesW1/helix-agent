@@ -43,6 +43,10 @@ AGENT_COMMANDS = {
 # Session-control commands gated to owners in shared (multi-user) sessions
 MANAGE_COMMANDS = {"/new", "/reset", "/clear", "/compact", "/model"}
 
+# Commands that expose private data (memory, every session, the task queue) or
+# run Bash-enabled turns. Owner-only everywhere, like /jobs and /skills.
+OWNER_ONLY_COMMANDS = {"/memory", "/session", "/tasks", "/heartbeat", "/queue"}
+
 
 def _personas_dir() -> Path:
     return Path(get_config().workspace_path) / "personas"
@@ -100,6 +104,11 @@ async def handle_slash(
     is_gated_manage_command = cmd in MANAGE_COMMANDS and not (cmd == "/model" and not args)
     if (is_gated_manage_command or is_ask_reset) and not can_manage_session:
         await send_fn("⛔ Only the owner can manage the shared session in this channel.")
+        return True
+
+    # allow_bash is the adapter's is_owner_sender() bit (see /jobs below).
+    if cmd in OWNER_ONLY_COMMANDS and not allow_bash:
+        await send_fn(f"⛔ The {cmd} command is owner-only.")
         return True
 
     # ── /ask[-persona] reset|new|clear — resets that dedicated session ─────
