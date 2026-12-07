@@ -2756,9 +2756,11 @@ async def test_call_claude_text_only_raises_invalid_scorer_output():
 async def test_run_liveness_skips_enriched_jobs_and_failed_companies(store, monkeypatch, tmp_path):
     good = await store.upsert_company("G", "google", {"queries": ["swe"]})
     bad = await store.upsert_company("B", "google", {"queries": ["pm"]})
+    part = await store.upsert_company("P", "google", {"queries": ["tpm"]})
     await store.sync_jobs(good, FetchResult(
         [make_job(good, "gone", description="short")], False, []))
     await store.sync_jobs(bad, FetchResult([make_job(bad, "b1", description="x" * 250)], False, []))
+    await store.sync_jobs(part, FetchResult([make_job(part, "p1", description="x" * 250)], False, []))
     await store._db.execute("UPDATE jobs SET last_seen_at='2020-01-01'")
     await store._db.commit()
     calls = []
@@ -2768,6 +2770,8 @@ async def test_run_liveness_skips_enriched_jobs_and_failed_companies(store, monk
         async def fetch(self, cfg, client):
             if cfg["queries"] == ["pm"]:
                 raise RuntimeError("429 Too Many Requests")
+            if cfg["queries"] == ["tpm"]:              # some queries were rate-limited
+                return FetchResult([], False, [], partial_failure=True)
             return FetchResult([], False, [])          # "gone" dropped off page 1
         async def fetch_details(self, job, client):
             calls.append(job.external_id)
@@ -2781,10 +2785,10 @@ async def test_run_liveness_skips_enriched_jobs_and_failed_companies(store, monk
         with patch("core.jobs.digest.send_digest", AsyncMock(return_value={"sent": 0, "jobs_sent": 0, "overflow": 0})):
             await service.run("manual")
 
-    assert calls == ["gone"]                           # one fetch, none for the 429 company
+    assert calls == ["gone"]               # one fetch, none for the 429 / partial companies
     by_ext = {j["external_id"]: j for j in await store.list_jobs(include_closed=True)}
     assert by_ext["gone"]["misses"] == 1 and by_ext["gone"]["closed_at"] is None
-    assert by_ext["b1"]["misses"] == 0
+    assert by_ext["b1"]["misses"] == 0 and by_ext["p1"]["misses"] == 0
 
 
 @pytest.mark.asyncio
@@ -2825,8 +2829,10 @@ async def test_google_adapter_keeps_results_when_one_query_fails():
     html_text = (FIXTURES / "google.html").read_text()
     ad = get_adapter("google")
     res = await ad.fetch({"queries": ["a", "b"]}, _QueryClient(html_text, ["a"]))
-    assert len(res.jobs) >= 3 and res.complete is False
+    assert len(res.jobs) >= 3 and res.complete is False and res.partial_failure is True
     assert any("'a'" in w and "429" in w for w in res.warnings)
+    ok = await ad.fetch({"queries": ["a", "b"]}, _QueryClient(html_text, []))
+    assert ok.partial_failure is False
     with pytest.raises(RuntimeError, match="429"):
         await ad.fetch({"queries": ["a", "b"]}, _QueryClient(html_text, ["a", "b"]))
 

@@ -108,6 +108,8 @@ class JobMonitorService:
                     await self.store.record_fetch(company["id"], ok=True, error=None)
                     summary["fetched"] += 1
                     summary["new_jobs"] += await self.store.sync_jobs(company["id"], result)
+                    if result.partial_failure:
+                        failed_company_ids.add(company["id"])
                     for warning in result.warnings:
                         message = f"{company['name']}: {warning}"
                         summary["warnings"].append(message)

@@ -199,7 +199,8 @@ class GoogleCareersAdapter:
                 )
         if failed_queries == len(cfg["queries"]):
             raise last_error
-        return FetchResult(jobs=list(by_id.values()), complete=False, warnings=warnings)
+        return FetchResult(jobs=list(by_id.values()), complete=False, warnings=warnings,
+                           partial_failure=failed_queries > 0)
 
     async def fetch_details(self, job, client) -> dict | None:
         """Fetch the job detail page. Returns {'title','location','description'}
