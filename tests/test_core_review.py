@@ -161,14 +161,14 @@ async def test_collect_distinguishes_failure_from_silence():
     assert await loop_._collect("c", "p", "m") == quoted
 
 
-async def _run_one_task(qm):
+async def _stop_processor(qm):
+    # Drive _run_next() by hand; the background loop must not race for the row.
     qm._processor_task.cancel()
     try:
         await qm._processor_task
     except asyncio.CancelledError:
         pass
     qm._processor_task = None
-    await qm._run_next()
 
 
 @pytest.mark.anyio
@@ -183,9 +183,10 @@ async def test_failed_queue_task_records_error(queue_db):
     qm.set_agent_loop(agent)
     qm.set_notification_service(notify)
     await qm.start()
+    await _stop_processor(qm)
     try:
         task = await qm.add_task("do it", "discord", "1")
-        await _run_one_task(qm)
+        await qm._run_next()
         row = await qm.get_task(task["id"])
     finally:
         await qm.stop()
@@ -204,9 +205,10 @@ async def test_silent_queue_task_is_still_done(queue_db):
     qm = QueueManager()
     qm.set_agent_loop(agent)
     await qm.start()
+    await _stop_processor(qm)
     try:
         task = await qm.add_task("do it", "discord", "1")
-        await _run_one_task(qm)
+        await qm._run_next()
         row = await qm.get_task(task["id"])
     finally:
         await qm.stop()
