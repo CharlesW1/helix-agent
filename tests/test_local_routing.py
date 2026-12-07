@@ -57,7 +57,7 @@ async def test_local_success_no_cloud(policy, monkeypatch, text_only):
         assert cmd[cmd.index("--allowedTools") + 1] == ""
         assert "Read" in cmd[cmd.index("--disallowedTools") + 1]
     else:
-        assert cmd[cmd.index("--disallowedTools") + 1] == "Bash"
+        assert cmd[cmd.index("--disallowedTools") + 1] == "Bash WebSearch"
         assert f"Read({backend.HELIX_DIR}/**)" in cmd[cmd.index("--allowedTools") + 1]
 
 
@@ -73,8 +73,15 @@ async def test_failure_fallback_clean_env_and_same_permissions(policy, monkeypat
     cloud_model = "claude-haiku-4-5" if text_only else "claude-sonnet-4-6"
     assert second.args[second.args.index("--model") + 1] == cloud_model
     assert second.kwargs["env"] == {"PATH": "/bin", "TEST_MARKER": "original"}
-    for flag in ("--allowedTools", "--disallowedTools", "--system-prompt"):
-        assert first.args[first.args.index(flag) + 1] == second.args[second.args.index(flag) + 1]
+    if text_only:
+        for flag in ("--allowedTools", "--disallowedTools", "--system-prompt"):
+            assert first.args[first.args.index(flag) + 1] == second.args[second.args.index(flag) + 1]
+    else:
+        for call in (first, second):
+            assert "Bash" in call.args[call.args.index("--disallowedTools") + 1].split()
+        assert "--mcp-config" in first.args
+        assert "--mcp-config" not in second.args
+        assert second.args[second.args.index("--system-prompt") + 1] == "system"
     local.communicate.assert_awaited_once_with(input=b"message")
     cloud.communicate.assert_awaited_once_with(input=b"message")
 
@@ -157,6 +164,10 @@ async def test_non_heartbeat_local_request_keeps_normal_flags(policy, monkeypatc
                           ["--session-id", "session"], 180, True)
     cmd = spawn.call_args.args
     assert "--permission-mode" not in cmd and "--tools" not in cmd
+    config = json.loads(cmd[cmd.index("--mcp-config") + 1])
+    assert config["mcpServers"]["helix_web"]["command"] == backend.sys.executable
+    assert "mcp__helix_web__search" in cmd[cmd.index("--allowedTools") + 1]
+    assert cmd[cmd.index("--disallowedTools") + 1] == "WebSearch"
 
 
 @pytest.mark.asyncio
@@ -360,3 +371,59 @@ async def test_scorer_local_first_false_sends_scoring_to_claude(policy, monkeypa
         "claude-opus-5-5", "resume", [{"id": 7, "title": "Engineer"}])
     assert scores[0]["score"] == 80
     assert seen == {"model": "claude-opus-5-5", "local_first": False}
+
+
+def search_events(*, error=True, tool="WebSearch"):
+    return [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": tool, "id": "search-1"}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "search-1"}]},
+         "tool_use_result": {"results": ["Web search error: unavailable"] if error else [
+             {"content": [{"title": "Python", "url": "https://docs.python.org"}]}]}},
+        {"type": "result", "is_error": False, "result": "Search finished",
+         "session_id": "session", "modelUsage": {}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_flag", ["--session-id", "--resume"])
+async def test_search_backend_error_resumes_on_cloud(policy, monkeypatch, session_flag):
+    local = process()
+    local.communicate.return_value = (json.dumps(search_events()).encode(), b"")
+    cloud = process("Verified sources")
+    spawn = AsyncMock(side_effect=[local, cloud])
+    monkeypatch.setattr(backend.asyncio, "create_subprocess_exec", spawn)
+    result = await backend._invoke("claude-sonnet-4-6", "system", "research request",
+                                   [session_flag, "session"], 180, allow_bash=False)
+    assert result[0] == "Verified sources"
+    first, second = spawn.call_args_list
+    assert "--verbose" in first.args
+    assert "--verbose" not in second.args
+    assert "--session-id" not in second.args
+    assert second.args[second.args.index("--resume") + 1] == "session"
+    assert second.args[second.args.index("--disallowedTools") + 1] == "Bash"
+    assert "ANTHROPIC_BASE_URL" not in second.kwargs["env"]
+    continuation = cloud.communicate.call_args.kwargs["input"].decode()
+    assert "Retry the failed web research" in continuation
+    assert "do not repeat actions" in continuation
+    assert first.args[first.args.index("--model") + 1] == policy.local_model
+
+
+@pytest.mark.asyncio
+async def test_successful_verbose_search_stays_local(policy, monkeypatch):
+    local = process()
+    local.communicate.return_value = (json.dumps(search_events(error=False)).encode(), b"")
+    spawn = AsyncMock(return_value=local)
+    monkeypatch.setattr(backend.asyncio, "create_subprocess_exec", spawn)
+    result = await request(False)
+    assert result[0] == "Search finished"
+    spawn.assert_awaited_once()
+
+
+def test_search_error_detection_ignores_prose_and_other_tools():
+    assert not backend._has_search_backend_error(search_events(tool="Read"))
+    assert not backend._has_search_backend_error([
+        {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Web search error: unavailable"}]}}
+    ])

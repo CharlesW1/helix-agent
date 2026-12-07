@@ -132,6 +132,12 @@ installed model (default `qwen38-local-100k:latest`),
 `models.local_timeout_seconds` bounds each local attempt (default 180).
 Failed local requests fall back to the requested Claude model, or
 `models.fallback` (default `sonnet`) when the requested model is local.
+Local chat turns use the bundled `helix_web` MCP search tool (DDGS) to retrieve
+web titles, URLs and snippets without a cloud LLM or search API key, and
+`WebFetch` to read source pages. Ollama writes the answer. Native `WebSearch`
+is disabled for local chat because its server-side search is unavailable there.
+Search queries are sent to public search providers; their availability and
+rate limits still apply. Heartbeats and text-only scoring do not load this tool.
 The existing Gemma job screen still runs before final scoring; a high Gemma
 score alone does not trigger a notification.
 
