@@ -222,9 +222,9 @@ Available in Discord, Telegram, and the web chat:
 | `/ask <question>` | Ask a question in a separate quick-answer session |
 | `/ask-usagi <q>` / `/ask-chiikawa <q>` | Ask a novelty guest persona (own session, discovered from `personas/`) |
 | `/ask-reset` | Reset an ask session (native Discord command; text: `/ask... reset`) |
-| `/skills` | List installed skills |
-| `/skill <name>` | Preview a skill |
-| `/skill new <name>` | Scaffold a new skill in the workspace |
+| `/skills` | List installed skills (owner only) |
+| `/skill <name>` | Preview a skill (owner only) |
+| `/skill new <name>` | Scaffold a new skill in the workspace (owner only) |
 
 ### Switching Models Mid-Conversation
 
