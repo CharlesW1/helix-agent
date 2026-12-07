@@ -9,4 +9,5 @@ build/
 venv/
 *.log
 .DS_Store
-.venv/
+.agent-work/
+.pytest_cache/

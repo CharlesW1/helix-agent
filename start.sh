@@ -12,10 +12,12 @@ export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/bin:$HOME/.volta/bin:$
 
 mkdir -p "$HOME/.helix/logs"
 
-# Don't start if already running
+# Don't start if already running. A stale PID file can name a PID the OS has
+# since reused, so the process must also be this checkout's main.py.
 if [ -f "$PID_FILE" ]; then
     PID=$(cat "$PID_FILE")
-    if kill -0 "$PID" 2>/dev/null; then
+    if kill -0 "$PID" 2>/dev/null \
+        && ps -p "$PID" -o command= 2>/dev/null | grep -qF "$HELIX_DIR/main.py"; then
         echo "Helix already running (PID $PID)"
         exit 0
     fi
@@ -58,25 +60,38 @@ if ! command -v claude &>/dev/null; then
     exit 1
 fi
 
-# Dependencies check
-DEP_ISSUES=$("$PYTHON" -W ignore -c "
-import pkg_resources, sys
-issues = []
+# Dependencies check: every requirements.txt line must be installed at a
+# matching version. If the checker itself fails it warns on stderr and lets
+# Helix start, so a checker bug never blocks a boot-time launch.
+DEP_ISSUES=$("$PYTHON" -W ignore - <<'PY'
+import re
+import sys
+from importlib import metadata
+
 try:
-    with open('requirements.txt') as f:
-        reqs = [l.strip() for l in f if l.strip() and not l.startswith('#')]
-    for req in reqs:
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        Requirement = None
+    with open("requirements.txt") as f:
+        lines = [line.split("#", 1)[0].strip() for line in f]
+    for line in filter(None, lines):
+        if Requirement is not None:
+            req = Requirement(line)
+            name, spec = req.name, req.specifier
+        else:
+            name, spec = re.split(r"[\s\[<>=!~;]", line, maxsplit=1)[0], None
         try:
-            pkg_resources.require(req)
-        except pkg_resources.DistributionNotFound as e:
-            issues.append('  Missing: ' + str(e.req))
-        except pkg_resources.VersionConflict as e:
-            issues.append('  Wrong version: ' + str(e.req) + ' (have ' + str(e.dist.version) + ')')
-except Exception:
-    pass
-for issue in issues:
-    print(issue)
-" 2>/dev/null)
+            version = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            print("  Missing: " + line)
+            continue
+        if spec is not None and not spec.contains(version, prereleases=True):
+            print(f"  Wrong version: {line} (have {version})")
+except Exception as exc:
+    print(f"WARNING: dependency check skipped: {exc}", file=sys.stderr)
+PY
+)
 
 if [ -n "$DEP_ISSUES" ]; then
     echo "ERROR: Missing or outdated dependencies:"
@@ -89,4 +104,4 @@ fi
 # ── Launch ──────────────────────────────────────────────────────────────────────
 nohup env PYTHONUNBUFFERED=1 "$PYTHON" "$HELIX_DIR/main.py" >> "$OUT_FILE" 2>&1 &
 echo $! > "$PID_FILE"
-echo "Helix started (PID $(cat $PID_FILE))"
+echo "Helix started (PID $(cat "$PID_FILE"))"

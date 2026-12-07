@@ -11,7 +11,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 from getpass import getpass
 from pathlib import Path
 
@@ -77,11 +76,9 @@ def _detect_timezone() -> str:
     # Try TZ env var
     if os.environ.get("TZ"):
         return os.environ["TZ"]
-    # Try Python's own detection
+    # Read the /etc/localtime symlink (time.tzname only gives abbreviations
+    # like "CST", which are not IANA names)
     try:
-        time.tzname[0]
-        # tzname gives abbreviations like "CST" — not usable as IANA names
-        # Fall back to reading the symlink
         tz_link = Path("/etc/localtime")
         if tz_link.is_symlink():
             target = str(tz_link.resolve())

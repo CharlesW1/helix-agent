@@ -133,7 +133,8 @@ class GoogleCareersAdapter:
 
     def config_schema(self, cfg: dict) -> dict:
         queries = (cfg or {}).get("queries") or []
-        if not queries or not all(isinstance(q, str) and q.strip() for q in queries):
+        # A bare string would iterate into single-character queries.
+        if not isinstance(queries, list) or not queries or not all(isinstance(q, str) and q.strip() for q in queries):
             raise ValueError("google adapter requires config {'queries': [<search terms>]}")
         if len(queries) > 5:
             raise ValueError("google adapter allows at most 5 queries per company")
@@ -146,11 +147,21 @@ class GoogleCareersAdapter:
         cfg = self.config_schema(cfg)
         by_id: dict[str, Job] = {}
         warnings = []
+        last_error = None
+        failed_queries = 0
         for q in cfg["queries"]:
             url = f"https://www.google.com/about/careers/applications/jobs/results?q={quote(q)}"
             if cfg.get("location"):
                 url += f"&location={quote(cfg['location'])}"
-            html_text = (await checked_get(client, url, self.allowed_hosts)).text
+            try:
+                html_text = (await checked_get(client, url, self.allowed_hosts)).text
+            except Exception as exc:
+                # Results are never complete, so a partial set closes nothing;
+                # keep the other queries' jobs.
+                last_error = exc
+                failed_queries += 1
+                warnings.append(f"query {q!r}: fetch failed — {exc}")
+                continue
             matches = _LINK_RE.findall(html_text)
             if not matches:
                 warnings.append(f"query {q!r}: no job links found — page layout may have changed")
@@ -186,6 +197,8 @@ class GoogleCareersAdapter:
                     department=None, posted_at=None,
                     raw_json=json.dumps({"query": q, "id": req_id, "slug": slug}),
                 )
+        if failed_queries == len(cfg["queries"]):
+            raise last_error
         return FetchResult(jobs=list(by_id.values()), complete=False, warnings=warnings)
 
     async def fetch_details(self, job, client) -> dict | None:

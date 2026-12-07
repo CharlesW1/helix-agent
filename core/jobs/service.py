@@ -7,7 +7,6 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 import httpx
 
@@ -96,6 +95,7 @@ class JobMonitorService:
         started = datetime.now(timezone.utc)
 
         fetch_errors = 0
+        failed_company_ids: set[int] = set()
         async with httpx.AsyncClient() as client:
             enabled = [c for c in await self.store.list_companies() if c["enabled"]]
             for company in enabled:
@@ -114,13 +114,19 @@ class JobMonitorService:
                         logger.warning(f"Fetch warning — {message}")
                 except Exception as exc:
                     fetch_errors += 1
+                    failed_company_ids.add(company["id"])
                     message = f"{company['name']}: {exc}"
                     await self.store.record_fetch(company["id"], ok=False, error=message)
                     summary["errors"].append(message)
                     logger.warning(f"Fetch failed — {message}")
 
-            await self._enrich_descriptions(client, enabled, summary)
-            await self._check_unlisted_jobs(client, enabled, summary, summary["started_at"])
+            enriched_ids = await self._enrich_descriptions(client, enabled, summary)
+            # A failed listing (e.g. 429) refreshed no last_seen_at, so every
+            # job would look unlisted; and a job enrich just fetched must not
+            # count a second miss in the same run.
+            await self._check_unlisted_jobs(
+                client, enabled, summary, summary["started_at"],
+                skip_job_ids=enriched_ids, skip_company_ids=failed_company_ids)
 
         try:
             resume_text, prefs_text, combined_hash, warning = await asyncio.to_thread(
@@ -217,11 +223,12 @@ class JobMonitorService:
         self.last_run = summary
         return summary
 
-    async def _enrich_descriptions(self, client, companies, summary) -> None:
+    async def _enrich_descriptions(self, client, companies, summary) -> set[int]:
         """Detail-fetch open jobs with placeholder descriptions (bounded).
         Live postings get real title/location/description; postings the
         source explicitly reports as gone get closed — this is the only
-        closure path for incomplete (first-page-only) sources."""
+        closure path for incomplete (first-page-only) sources. Returns the
+        ids whose detail page was requested this run."""
         capable = {}
         for company in companies:
             try:
@@ -230,8 +237,9 @@ class JobMonitorService:
                 continue  # unknown adapter already recorded by the fetch loop
             if hasattr(adapter, "fetch_details"):
                 capable[company["id"]] = adapter
+        fetched: set[int] = set()
         if not capable:
-            return
+            return fetched
         from core.jobs.models import Job
         budget = ENRICH_MAX_PER_RUN
         for job_dict in await self.store.jobs_needing_enrichment(
@@ -242,6 +250,7 @@ class JobMonitorService:
             if adapter is None:
                 continue
             budget -= 1
+            fetched.add(job_dict["id"])
             try:
                 job = Job(**{k: v for k, v in job_dict.items() if k in Job.__annotations__})
                 details = await adapter.fetch_details(job, client)
@@ -262,18 +271,26 @@ class JobMonitorService:
                         )
                 else:
                     await self.store.update_job_details(job_dict["id"], details)
+                    if details.get("title") or details.get("location"):
+                        # Same proof of life the liveness check requires.
+                        await self.store.mark_job_alive(job_dict["id"])
             except Exception as exc:
                 message = f"Enrichment failed for job #{job_dict['id']}: {exc}"
                 summary["warnings"].append(message)
                 logger.warning(message)
+        return fetched
 
-    async def _check_unlisted_jobs(self, client, companies, summary, seen_before: str) -> None:
+    async def _check_unlisted_jobs(self, client, companies, summary, seen_before: str,
+                                   skip_job_ids=frozenset(),
+                                   skip_company_ids=frozenset()) -> None:
         """Re-check open jobs that an incomplete source stopped listing.
         Explicit "posting removed" pages count a miss (closed on the second);
         live pages refresh last_seen_at; anything ambiguous changes nothing."""
         from core.jobs.models import Job
         adapters = {}
         for company in companies:
+            if company["id"] in skip_company_ids:
+                continue  # its listing failed this run
             try:
                 adapter = get_adapter(company["adapter"])
             except Exception:
@@ -285,6 +302,8 @@ class JobMonitorService:
         jobs = await self.store.jobs_needing_liveness_check(
             list(adapters), seen_before, LIVENESS_MAX_PER_RUN)
         for job_dict in jobs:
+            if job_dict["id"] in skip_job_ids:
+                continue
             adapter = adapters[job_dict["company_id"]]
             try:
                 job = Job(**{k: v for k, v in job_dict.items() if k in Job.__annotations__})
